@@ -23,16 +23,32 @@ fn to_js_error(e: CompileError) -> JsValue {
 
 /// Compile KML source to HTML (body snippet). Used by tests, the compile_kml binary, and callers that need Result rather than JsValue.
 pub fn compile_inner(source: &str) -> Result<String, CompileError> {
+    compile_with(source, false)
+}
+
+/// Like [`compile_inner`] but strips raw `:::html` blocks, allowlists link URL
+/// schemes, and validates code-fence language identifiers. Use when rendering
+/// KML from untrusted sources.
+pub fn compile_inner_safe(source: &str) -> Result<String, CompileError> {
+    compile_with(source, true)
+}
+
+fn compile_with(source: &str, safe: bool) -> Result<String, CompileError> {
     let spans = pre_lex(source)?;
     let (expanded, _adjusted_spans) = expand_macros(source, &spans);
     let (frontmatter, blocks) = parse_blocks(&expanded)?;
-    let mut emitter = Emitter::new();
+    let mut emitter = if safe { Emitter::new_safe() } else { Emitter::new() };
     Ok(emitter.emit_html(&blocks, frontmatter.as_deref()))
 }
 
 #[wasm_bindgen]
 pub fn compile(source: &str) -> Result<String, JsValue> {
     compile_inner(source).map_err(to_js_error)
+}
+
+#[wasm_bindgen]
+pub fn compile_safe(source: &str) -> Result<String, JsValue> {
+    compile_inner_safe(source).map_err(to_js_error)
 }
 
 #[cfg(test)]
@@ -601,6 +617,141 @@ title: x
         let source = r#"One backtick: `single`, or `` `code` with `` backticks ``."#;
         let r = pre_lex(source);
         assert!(r.is_ok(), "pre_lex should succeed: {:?}", r);
+    }
+
+    #[test]
+    fn test_safe_mode_strips_raw_html_block() {
+        let source = ":::html\n<script>alert(1)</script>\n:::";
+        let unsafe_html = compile_inner(source).expect("unsafe compile");
+        assert!(
+            unsafe_html.contains("<script>alert(1)</script>"),
+            "default mode should pass raw HTML through; got: {unsafe_html}"
+        );
+
+        let safe = compile_inner_safe(source).expect("safe compile");
+        assert!(
+            !safe.contains("<script>"),
+            "safe mode should strip <script> from raw HTML block; got: {safe}"
+        );
+        assert!(
+            safe.contains("raw HTML block stripped"),
+            "safe mode should leave a marker comment; got: {safe}"
+        );
+    }
+
+    #[test]
+    fn test_safe_mode_neutralizes_dangerous_link_schemes() {
+        let cases = [
+            "[x](javascript:alert(1))",
+            "[x](JavaScript:alert(1))",
+            "[x](data:text/html,<script>alert(1)</script>)",
+            "[x](vbscript:msgbox(1))",
+            "[x](  javascript:alert(1))",
+        ];
+        for source in cases {
+            let safe = compile_inner_safe(source).expect("safe compile");
+            assert!(
+                safe.contains("<a href=\"\">"),
+                "safe mode should empty disallowed scheme href for {source}; got: {safe}"
+            );
+            assert!(
+                !safe.to_lowercase().contains("javascript:")
+                    && !safe.to_lowercase().contains("vbscript:")
+                    && !safe.to_lowercase().contains("data:text/html"),
+                "safe mode should drop dangerous scheme content for {source}; got: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_safe_mode_preserves_allowlisted_and_relative_urls() {
+        let cases = [
+            ("[x](https://example.com)", "https://example.com"),
+            ("[x](http://example.com/p?q=1)", "http://example.com/p?q=1"),
+            ("[x](mailto:a@b.co)", "mailto:a@b.co"),
+            ("[x](tel:+15551234)", "tel:+15551234"),
+            ("[x](/relative/path)", "/relative/path"),
+            ("[x](relative.html)", "relative.html"),
+            ("[x](#fragment)", "#fragment"),
+            ("[x](?q=1)", "?q=1"),
+        ];
+        for (source, expected_href) in cases {
+            let safe = compile_inner_safe(source).expect("safe compile");
+            assert!(
+                safe.contains(&format!("href=\"{expected_href}\"")),
+                "safe mode should preserve {expected_href}; got: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_safe_mode_sanitizes_footnote_href() {
+        let source = "claim^[See doc](javascript:alert(1))";
+        let safe = compile_inner_safe(source).expect("safe compile");
+        assert!(
+            !safe.to_lowercase().contains("javascript:"),
+            "safe mode should drop javascript: in footnote backlink; got: {safe}"
+        );
+        let unsafe_html = compile_inner(source).expect("unsafe compile");
+        assert!(
+            unsafe_html.to_lowercase().contains("javascript:"),
+            "default mode keeps javascript: in footnote; got: {unsafe_html}"
+        );
+    }
+
+    #[test]
+    fn test_safe_mode_drops_unsafe_code_lang() {
+        let source = "```\"><script>alert(1)</script>\nbody\n```";
+        let safe = compile_inner_safe(source).expect("safe compile");
+        assert!(
+            !safe.contains("<script>alert(1)</script>"),
+            "safe mode should not pass script through code lang; got: {safe}"
+        );
+        assert!(
+            safe.contains("<pre><code>body</code></pre>"),
+            "safe mode should drop the class for invalid lang; got: {safe}"
+        );
+    }
+
+    #[test]
+    fn test_default_mode_escapes_code_lang_attribute() {
+        // Even outside safe mode, the lang attribute must not allow attribute
+        // breakout; the value should be HTML-escaped.
+        let source = "```rust\"\nfn main() {}\n```";
+        let html = compile_inner(source).expect("compile");
+        assert!(
+            !html.contains("\"><") && !html.contains("rust\""),
+            "lang attribute must be escaped; got: {html}"
+        );
+        assert!(
+            html.contains("class=\"language-rust&quot;\""),
+            "expected escaped quote in lang class; got: {html}"
+        );
+    }
+
+    #[test]
+    fn test_safe_mode_keeps_normal_code_lang() {
+        let source = "```rust\nfn main() {}\n```";
+        let safe = compile_inner_safe(source).expect("safe compile");
+        assert!(
+            safe.contains("class=\"language-rust\""),
+            "safe mode should keep safe lang identifiers; got: {safe}"
+        );
+    }
+
+    #[test]
+    fn test_live_compiler_safe_mode() {
+        let source = ":::html\n<script>alert(1)</script>\n:::\n\n[x](javascript:alert(1))";
+        let mut safe_live = live::LiveCompilerInner::new_safe();
+        let safe_html = safe_live.render(source).expect("safe live render");
+        assert!(
+            !safe_html.contains("<script>"),
+            "safe live compiler should strip script; got: {safe_html}"
+        );
+        assert!(
+            !safe_html.to_lowercase().contains("javascript:"),
+            "safe live compiler should sanitise hrefs; got: {safe_html}"
+        );
     }
 
     #[test]

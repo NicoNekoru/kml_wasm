@@ -47,11 +47,21 @@ pub struct LiveCompilerInner {
     cache: HashMap<String, Vec<Block>>,
     stats: LiveRenderStats,
     render_count: u64,
+    safe: bool,
 }
 
 impl LiveCompilerInner {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Stateful renderer that uses the safe emitter (no raw HTML, allowlisted
+    /// link schemes, validated code-fence languages).
+    pub fn new_safe() -> Self {
+        Self {
+            safe: true,
+            ..Self::default()
+        }
     }
 
     pub fn render(&mut self, source: &str) -> Result<String, CompileError> {
@@ -79,7 +89,11 @@ impl LiveCompilerInner {
             next_cache.insert(chunk.clone(), chunk_blocks);
         }
 
-        let mut emitter = Emitter::new();
+        let mut emitter = if self.safe {
+            Emitter::new_safe()
+        } else {
+            Emitter::new()
+        };
         let html = emitter.emit_html(&blocks, frontmatter.as_deref());
 
         self.cache = next_cache;
@@ -124,6 +138,14 @@ impl LiveCompiler {
     pub fn new() -> Self {
         Self {
             inner: LiveCompilerInner::new(),
+        }
+    }
+
+    /// JS-visible factory: `LiveCompiler.new_safe()` constructs a renderer that
+    /// strips raw HTML and sanitises link URLs / code-fence languages.
+    pub fn new_safe() -> Self {
+        Self {
+            inner: LiveCompilerInner::new_safe(),
         }
     }
 

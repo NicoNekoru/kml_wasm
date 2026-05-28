@@ -3,6 +3,7 @@
 
 use crate::ast::{Block, Inline, TableAlignment, TableCell};
 use crate::inline::parse_inline;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn escape_html(s: &str) -> String {
@@ -12,9 +13,50 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Safe-mode URL allowlist. Returns the original href if its scheme is permitted
+/// or if it's a fragment / query / relative / protocol-relative reference;
+/// otherwise returns an empty string so the link renders inert.
+fn sanitize_url(href: &str) -> String {
+    let trimmed = href.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('?')
+        || trimmed.starts_with('/')
+    {
+        return href.to_string();
+    }
+    let mut scheme_end = None;
+    for (i, b) in trimmed.bytes().enumerate() {
+        match b {
+            b':' => {
+                scheme_end = Some(i);
+                break;
+            }
+            b'/' | b'?' | b'#' => break,
+            _ => continue,
+        }
+    }
+    let Some(end) = scheme_end else {
+        return href.to_string();
+    };
+    let scheme = trimmed[..end].to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" | "mailto" | "tel" | "ftp" | "ftps" | "sms" => href.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn is_safe_lang(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
+}
+
 pub struct Emitter {
     footnote_table: Vec<(String, String)>,
     heading_ids: HashMap<String, String>,
+    safe: bool,
 }
 
 impl Emitter {
@@ -22,6 +64,26 @@ impl Emitter {
         Self {
             footnote_table: Vec::new(),
             heading_ids: HashMap::new(),
+            safe: false,
+        }
+    }
+
+    /// Emitter that strips raw HTML blocks, allowlists link schemes, and
+    /// validates code-fence language identifiers. Use when rendering KML from
+    /// untrusted sources.
+    pub fn new_safe() -> Self {
+        Self {
+            footnote_table: Vec::new(),
+            heading_ids: HashMap::new(),
+            safe: true,
+        }
+    }
+
+    fn render_href<'a>(&self, href: &'a str) -> Cow<'a, str> {
+        if self.safe {
+            Cow::Owned(sanitize_url(href))
+        } else {
+            Cow::Borrowed(href)
         }
     }
 
@@ -38,13 +100,14 @@ impl Emitter {
             out += "\n<footer class=\"footnotes\">\n<ol>\n";
             for (i, (note, href)) in self.footnote_table.iter().enumerate() {
                 let num = i + 1;
-                let link_part = if href.is_empty() {
+                let safe_href = self.render_href(href);
+                let link_part = if safe_href.is_empty() {
                     String::new()
                 } else {
                     format!(
                         " <a href=\"{}\">{}</a>",
-                        escape_html(href),
-                        escape_html(href)
+                        escape_html(safe_href.as_ref()),
+                        escape_html(safe_href.as_ref())
                     )
                 };
                 out += &format!(
@@ -175,10 +238,10 @@ impl Emitter {
                 out
             }
             Block::CodeBlock { lang, content } => {
-                let lang_attr = if lang.is_empty() {
+                let lang_attr = if lang.is_empty() || (self.safe && !is_safe_lang(lang)) {
                     String::new()
                 } else {
-                    format!(" class=\"language-{lang}\"")
+                    format!(" class=\"language-{}\"", escape_html(lang))
                 };
                 format!(
                     "<pre><code{lang_attr}>{}</code></pre>",
@@ -191,7 +254,13 @@ impl Emitter {
                     escape_html(content)
                 )
             }
-            Block::HtmlBlock { content } => content.clone(),
+            Block::HtmlBlock { content } => {
+                if self.safe {
+                    "<!-- kml: raw HTML block stripped in safe mode -->".to_string()
+                } else {
+                    content.clone()
+                }
+            }
         }
     }
 
@@ -240,9 +309,10 @@ impl Emitter {
                 )
             }
             Inline::Link { text, href } => {
+                let safe_href = self.render_href(href);
                 format!(
                     "<a href=\"{}\">{}</a>",
-                    escape_html(href),
+                    escape_html(safe_href.as_ref()),
                     escape_html(text)
                 )
             }

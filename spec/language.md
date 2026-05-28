@@ -89,10 +89,19 @@ For the math parsing, we effectively only care about things within latex math en
 Again, we compile these to HTML. Mathjax chooses to do this by parsing as svgs, which can allow copy paste with annotation and carefully used user-select. However, we should consider that this may not be optimal.
 
 # HTML
-Using explicit HTML is allowed. No sanitisation is performed; trust level is the same as raw HTML.
+Using explicit HTML is allowed. No sanitisation is performed in the default mode; trust level is the same as raw HTML.
 
 ## Raw HTML fence (compiler)
 A block starting with a line `:::html` and closed by a line containing only `:::` passes the inner lines through verbatim into the HTML output (no escaping). Use this for trusted embeds—for example a `<div class="kml-playground-embed" data-kml-default-b64="…">` marker that the site hydrates with the live KML editor (see project README).
+
+## Safe mode
+Callers rendering untrusted KML can opt into safe mode via `compile_safe` (and `LiveCompiler.new_safe()` for the stateful renderer). Safe mode:
+
+- Replaces the contents of `:::html` raw HTML blocks with a stripped-out marker comment.
+- Restricts `[text](url)` and `^[note](url)` link/footnote schemes to an allowlist (`http`, `https`, `mailto`, `tel`, `ftp`, `ftps`, `sms`) plus fragment, query, absolute-path, and protocol-relative URLs. Disallowed schemes (e.g. `javascript:`, `data:`, `vbscript:`) collapse to an empty `href`.
+- Drops the `class="language-…"` attribute on code fences whose language identifier contains anything outside `[A-Za-z0-9._+-]`.
+
+Safe mode only changes emission; the parser and AST are identical between modes, so the live renderer's chunk cache stays valid if a host toggles safety per-compiler instance. The lang attribute is HTML-escaped in both modes.
 
 # Parsing
 If there is invalid syntax or a parsing error, do not try to error correct. Fail quickly. Whether the HTML be invalid, or the tex be invalid, fail to compile.
