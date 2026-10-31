@@ -105,7 +105,7 @@ fn parse_blocks_inner(
             continue;
         }
         if let Some((level, id, text)) = parse_heading(trimmed) {
-            if level < 1 || level > 6 {
+            if !(1..=6).contains(&level) {
                 return Err(CompileError {
                     message: "Heading level must be 1-6".into(),
                     offset: 0,
@@ -305,13 +305,15 @@ fn parse_heading(line: &str) -> Option<(u8, Option<String>, &str)> {
     if !rest.starts_with('#') {
         return None;
     }
-    let after_hash = rest[1..].trim_start();
-    let (level, after_level) = if after_hash.starts_with('[') {
-        let close = after_hash.find(']')?;
-        let n: u8 = after_hash[1..close].parse().ok()?;
-        (n, after_hash[close + 1..].trim_start())
+    let after_first_hash = rest[1..].trim_start();
+    let (level, after_level) = if after_first_hash.starts_with('[') {
+        let close = after_first_hash.find(']')?;
+        let n: u8 = after_first_hash[1..close].parse().ok()?;
+        (n, after_first_hash[close + 1..].trim_start())
     } else {
-        (1, after_hash)
+        let hash_count = rest.bytes().take_while(|byte| *byte == b'#').count();
+        let level = u8::try_from(hash_count).unwrap_or(u8::MAX);
+        (level, rest[hash_count..].trim_start())
     };
     let (text, id) = if let Some(brace) = after_level.find("{#") {
         let end = after_level[brace + 2..].find('}')?;
@@ -770,7 +772,7 @@ enum OrderedMarkerSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrderedState {
     template: OrderedTemplate,
-    next_value: usize,
+    next_value: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -833,8 +835,11 @@ impl CounterStyle {
 }
 
 /// Detect if a trimmed line starts with any list marker.
-fn is_list_marker(trimmed: &str) -> bool {
+pub(crate) fn is_list_marker(trimmed: &str) -> bool {
     if trimmed.starts_with("- ") || trimmed.starts_with("-[") || trimmed.starts_with("=[") {
+        return true;
+    }
+    if classify_inferred_ordered_marker(trimmed).is_some() {
         return true;
     }
     let Some(rest) = trimmed.strip_prefix('=') else {
@@ -885,6 +890,13 @@ fn classify_marker(trimmed: &str) -> Option<ParsedMarker<'_>> {
         }
     }
 
+    // Inferred ordered syntax: 1. text, 2) text, a. text, iv) text, etc.
+    // The visible marker establishes both the counter style and its continuation
+    // template, so a following bare `=` uses the inferred prefix and suffix.
+    if let Some(marker) = classify_inferred_ordered_marker(trimmed) {
+        return Some(marker);
+    }
+
     // Legacy ordered syntax: -[x].
     if let Some(rest) = trimmed.strip_prefix("-[") {
         let (spec, after) = split_bracket_marker(rest)?;
@@ -905,6 +917,21 @@ fn classify_marker(trimmed: &str) -> Option<ParsedMarker<'_>> {
     }
 
     None
+}
+
+fn classify_inferred_ordered_marker(trimmed: &str) -> Option<ParsedMarker<'_>> {
+    let marker_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let label_raw = &trimmed[..marker_end];
+    if !label_raw.ends_with('.') && !label_raw.ends_with(')') {
+        return None;
+    }
+
+    let (template, start) = parse_ordered_marker_spec(label_raw)?;
+    Some(ParsedMarker {
+        kind: ListKind::Ordered,
+        rest: trimmed[marker_end..].trim_start(),
+        ordered: Some(OrderedMarkerSpec::Explicit { template, start }),
+    })
 }
 
 fn split_bracket_marker(rest: &str) -> Option<(&str, &str)> {
@@ -1062,12 +1089,15 @@ fn infer_simple_counter(counter: &str) -> Option<(CounterStyle, usize)> {
     None
 }
 
-fn resolve_ordered_marker(spec: OrderedMarkerSpec, state: &mut Option<OrderedState>) -> String {
+fn resolve_ordered_marker(
+    spec: OrderedMarkerSpec,
+    state: &mut Option<OrderedState>,
+) -> Result<String, CompileError> {
     match spec {
         OrderedMarkerSpec::Explicit { template, start } => {
             *state = Some(OrderedState {
                 template,
-                next_value: start,
+                next_value: Some(start),
             });
         }
         OrderedMarkerSpec::Continue => {
@@ -1079,7 +1109,7 @@ fn resolve_ordered_marker(spec: OrderedMarkerSpec, state: &mut Option<OrderedSta
                         style,
                         slot: style.slot(),
                     },
-                    next_value: 1,
+                    next_value: Some(1),
                 });
             }
         }
@@ -1088,9 +1118,13 @@ fn resolve_ordered_marker(spec: OrderedMarkerSpec, state: &mut Option<OrderedSta
     let state = state
         .as_mut()
         .expect("ordered list marker state must be initialized");
-    let marker = state.template.render(state.next_value);
-    state.next_value += 1;
-    marker
+    let value = state.next_value.ok_or_else(|| CompileError {
+        message: "Ordered list counter exceeds the supported range".into(),
+        offset: 0,
+    })?;
+    let marker = state.template.render(value);
+    state.next_value = value.checked_add(1);
+    Ok(marker)
 }
 
 fn parse_alpha_counter(raw: &str, uppercase: bool) -> Option<usize> {
@@ -1105,7 +1139,9 @@ fn parse_alpha_counter(raw: &str, uppercase: bool) -> Option<usize> {
         if !uppercase && !c.is_ascii_lowercase() {
             return None;
         }
-        value = value * 26 + (c.to_ascii_lowercase() as usize - 'a' as usize + 1);
+        value = value
+            .checked_mul(26)?
+            .checked_add(c.to_ascii_lowercase() as usize - 'a' as usize + 1)?;
     }
     Some(value)
 }
@@ -1140,9 +1176,9 @@ fn parse_roman_counter(raw: &str, uppercase: bool) -> Option<usize> {
     for c in raw.chars().rev() {
         let value = roman_digit_value(c)? as isize;
         if value < prev {
-            total -= value;
+            total = total.checked_sub(value)?;
         } else {
-            total += value;
+            total = total.checked_add(value)?;
             prev = value;
         }
     }
@@ -1251,7 +1287,12 @@ fn parse_list(
                     let spec = marker
                         .ordered
                         .expect("ordered markers must carry an ordered marker spec");
-                    Some(resolve_ordered_marker(spec, &mut ordered_state))
+                    Some(resolve_ordered_marker(spec, &mut ordered_state).map_err(
+                        |mut error| {
+                            error.offset = byte_offset_from_lines(lines, i, 0);
+                            error
+                        },
+                    )?)
                 } else {
                     None
                 };

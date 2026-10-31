@@ -7,7 +7,7 @@
 //! full block list so global output such as footnotes stays correct.
 
 use crate::ast::Block;
-use crate::block::parse_blocks;
+use crate::block::{is_list_marker, parse_blocks};
 use crate::emit::Emitter;
 use crate::macros::expand_macros;
 use crate::prelex::{pre_lex, CompileError};
@@ -81,7 +81,11 @@ impl LiveCompilerInner {
                 reused_chunks += 1;
                 cached_blocks.clone()
             } else {
-                let (_chunk_frontmatter, parsed) = parse_blocks(chunk)?;
+                let (_chunk_frontmatter, parsed) = parse_blocks(chunk).map_err(|error| {
+                    // Chunk offsets are local and macro expansion changes byte
+                    // positions. Reuse the full compiler's source-mapped error.
+                    crate::compile_inner(source).err().unwrap_or(error)
+                })?;
                 parsed_chunks += 1;
                 parsed
             };
@@ -152,7 +156,7 @@ impl LiveCompiler {
     pub fn render(&mut self, source: &str) -> Result<String, JsValue> {
         self.inner
             .render(source)
-            .map_err(|e| JsValue::from_str(&format!("{} at offset {}", e.message, e.offset)))
+            .map_err(|error| JsValue::from_str(&crate::format_compile_error(source, &error, None)))
     }
 
     pub fn stats_json(&self) -> String {
@@ -260,8 +264,8 @@ fn consume_html_fence(lines: &[&str], start: usize) -> usize {
 }
 
 fn starts_multiline_display_math(trimmed: &str) -> bool {
-    if trimmed.starts_with("\\[") {
-        return true;
+    if let Some(after_open) = trimmed.strip_prefix("\\[") {
+        return !after_open.contains("\\]");
     }
     trimmed.starts_with("$$") && trimmed[2..].find("$$").is_none()
 }
@@ -320,29 +324,6 @@ fn is_heading(trimmed: &str) -> bool {
     trimmed.starts_with('#')
 }
 
-fn is_list_marker(trimmed: &str) -> bool {
-    if trimmed.starts_with("- ") || trimmed.starts_with("-[") || trimmed.starts_with("=[") {
-        return true;
-    }
-    let Some(rest) = trimmed.strip_prefix('=') else {
-        return false;
-    };
-    if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
-        return true;
-    }
-    let mut parts = rest.splitn(2, char::is_whitespace);
-    let label = parts.next().unwrap_or("");
-    if parts.next().is_none() {
-        return false;
-    }
-    let counter = label.trim_end_matches(&['.', ')'][..]);
-    !counter.is_empty()
-        && counter.chars().all(|c| c.is_ascii_alphanumeric())
-        && label[counter.len()..]
-            .chars()
-            .all(|c| matches!(c, '.' | ')'))
-}
-
 fn is_blockquote_marker(trimmed: &str) -> bool {
     let Some(after_marker) = trimmed.strip_prefix('>') else {
         return false;
@@ -398,5 +379,50 @@ $$
         assert_eq!(stats.chunks, 3);
         assert_eq!(stats.parsed_chunks, 1);
         assert_eq!(stats.reused_chunks, 2);
+    }
+
+    #[test]
+    fn live_diagnostics_match_full_compile_after_frontmatter_and_macros() {
+        let source = concat!(
+            "---\ntitle: Unicode\n---\n\n",
+            "First paragraph \\n then prose.\n\n",
+            "| A | B |\n| --- | --- |\n|🙂| ^ |\n",
+        );
+        let expected = crate::lint_source(source);
+        let mut compiler = LiveCompilerInner::new();
+        let error = compiler.render(source).expect_err("table merge must fail");
+        let diagnostic = crate::diagnose_compile_error(source, &error);
+        assert_eq!(expected, vec![diagnostic.clone()]);
+        assert_eq!(diagnostic.line_text, "|🙂| ^ |");
+    }
+
+    #[test]
+    fn live_render_matches_full_compile_for_bracket_math() {
+        let source = concat!(
+            "Inline \\(x + y\\).\n\n",
+            "\\[a^2 + b^2 = c^2\\] followed by prose.\n\n",
+            "\\[\nD_{KL}(P \\| Q)\n\\]\n\n",
+            "Trailing paragraph.",
+        );
+        let expected = compile_inner(source).expect("full compile");
+        let mut compiler = LiveCompilerInner::new();
+        let actual = compiler.render(source).expect("live render");
+
+        assert_eq!(actual, expected);
+        assert!(actual.contains("math-inline"));
+        assert_eq!(actual.matches("math-display").count(), 2);
+        assert!(actual.contains("Trailing paragraph."));
+    }
+
+    #[test]
+    fn live_render_matches_full_compile_for_inferred_ordered_lists() {
+        let source = "1. first\n2. second\n= third\n\nTrailing paragraph.";
+        let expected = compile_inner(source).expect("full compile");
+        let mut compiler = LiveCompilerInner::new();
+        let actual = compiler.render(source).expect("live render");
+
+        assert_eq!(actual, expected);
+        assert!(actual.contains("<span class=\"kml-list-marker\">3.</span>"));
+        assert!(actual.contains("Trailing paragraph."));
     }
 }

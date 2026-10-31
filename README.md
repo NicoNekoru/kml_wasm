@@ -19,6 +19,20 @@ cat path/to/file.kml | cargo run --bin compile_kml
 
 The command prints the compiled body HTML snippet to stdout and reports compile errors with line, column, and byte offset diagnostics.
 
+## Linter
+
+`kml-lint` validates a file without emitting HTML and reports the original
+source line, column, caret, expected delimiter, and a corrective hint:
+
+```bash
+cargo run --bin kml-lint -- path/to/file.kml
+cargo run --bin kml-lint -- --json path/to/file.kml
+```
+
+The JSON form is intended for editor integrations. Inline math is line-scoped,
+so a missing `$` or `\)` is reported at its opening delimiter instead of being
+incorrectly paired with a later display-math block.
+
 ## Rust API
 
 ```rust

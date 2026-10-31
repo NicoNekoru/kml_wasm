@@ -37,15 +37,16 @@ Important cases:
     - Bold may contain italics; italics may contain bold.  
     - Chronological left-to-right tokenisation; longest delimiter wins.  
     - Unbalanced delimiters are a compile-time error.  
-* /^# / -- (# text)for headings
-    * /^#\[(\d+)\]/ -- (#[n] text) for n-th level headings
-    - Optional explicit ID: `#[n] text {#id}`  
+* /^(#{1,6}) / -- repeated hashes select heading levels 1 through 6 (`# text`, `## text`, …, `###### text`).
+    * /^#\[(\d+)\]/ -- `#[n] text` remains an explicit form for an n-th level heading.
+    - Optional explicit ID: `### text {#id}` or `#[3] text {#id}`.
 * /^\s*- / -- (- text) at the start of the line for unordered list
+    * /^\s*(\d+|[A-Za-z]+)[.)] / -- visible ordered markers such as `1.`, `2)`, `a.`, or `iv)` infer their numeric, alphabetic, or roman continuation template.
     * /^\s*= / -- (`= text`) for an ordered-list item that continues the current marker template. If it starts a new ordered list, it uses arabic markers beginning at `1.`.
     * /^\s*=\[(.+?)\] / -- explicit ordered-list marker template. Simple shorthands are `=[1]`, `=[a]`, `=[A]`, `=[i]`, `=[I]`, and suffix forms such as `=[a)]`; bare shorthands default to a trailing dot.
     * A colon supplies the starting value for the template: `=[1:4]` renders `4.`, `=[a:i]` renders `i.`, and `=[a):i]` renders `i)`.
     * Verbose labels must use exactly one counter slot to avoid ambiguity: `=[Problem {a}:i]` renders `Problem i`, then bare `=` continues as `Problem j`. Slots are `{1}`, `{a}`, `{A}`, `{i}`, and `{I}`.
-    * Explicit markers update the continuation state for later bare `=` items. This supports gaps and style switches inside one semantic ordered list.
+    * Explicit and inferred markers update the continuation state for later bare `=` items. This supports gaps and style switches inside one semantic ordered list: `3) third` followed by `= fourth` renders `4)`.
     * NOTE: List depth is determined by the file-wide indent unit set at the first nested list.
     * NOTE: For some level of list depth, that number of tabs/spaces is treated as the start of the line. This means that we can next code blocks, lists, math environments, etc. within some list level.
 * /^\s*> / -- (`> text`) for blockquotes.
@@ -75,6 +76,8 @@ Important cases:
     * NOTE: As an implementation detail which doesn't matter too much for now: for our particular rendering/compilation, the note is sticky on the footer of the screen, so long as the footnoted item is visible and we have not reached the actual end of the document.
     * NOTE: Perhaps we will use a proper bibliography with bibtex citation formats later on. For now, just enumerated arabic superscripts with href like ^[[1](href)] with a consolidated bibliography that is an ordered list of urls at the end.
 * /\\\((.*?)\\\)|\$(.*?)\$/ -- (\(text\) or $text$) for inline math environments
+    - Inline math is line-scoped. Its closing `$` or `\)` must occur before the
+      next line break; otherwise compilation fails at the opening delimiter.
 * /\\\[((.|\n)*?)\\\]|\$\$((.|\n)*?)\$\$/ -- (\[ \n text\] or $$text\n$$) for display math environments
     - Display math is a block; its bounding box inherits the indentation of its opening delimiter.  
     - A display-math span may appear inside paragraph text; it splits the surrounding text into paragraph/display/paragraph blocks.

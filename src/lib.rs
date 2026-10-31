@@ -13,12 +13,108 @@ mod prelex;
 use block::parse_blocks;
 use emit::Emitter;
 pub use live::{LiveCompiler, LiveCompilerInner, LiveRenderStats};
-use macros::expand_macros;
-use prelex::{pre_lex, CompileError};
+use macros::{expand_macros, original_source_offset};
+use prelex::pre_lex;
+pub use prelex::CompileError;
 use wasm_bindgen::prelude::*;
 
-fn to_js_error(e: CompileError) -> JsValue {
-    JsValue::from_str(&format!("{} at offset {}", e.message, e.offset))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceDiagnostic {
+    pub message: String,
+    pub help: Option<String>,
+    pub offset: usize,
+    pub line: usize,
+    pub column: usize,
+    pub line_text: String,
+}
+
+impl SourceDiagnostic {
+    pub fn from_compile_error(source: &str, error: &CompileError) -> Self {
+        let mut offset = error.offset.min(source.len());
+        // Diagnostics are public and must remain safe even if a caller passes
+        // an offset into the middle of a UTF-8 character.
+        while !source.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let before = &source[..offset];
+        let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
+        let column = source[line_start..offset].chars().count() + 1;
+        let line_text = source[line_start..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let help = if error.message.contains("inline math delimiter `$`") {
+            Some(
+                "Close inline math on the same line. If the opening dollar sign is literal, write `\\$`."
+                    .to_string(),
+            )
+        } else if error.message.contains("inline math delimiter `\\(`") {
+            Some("Close inline math with `\\)` on the same line.".to_string())
+        } else if error.message.contains("display math delimiter") {
+            Some("Add the matching display-math delimiter after the equation.".to_string())
+        } else if error.message.contains("code fence delimiter") {
+            Some("Add a closing triple-backtick fence at the same indentation.".to_string())
+        } else if error.message.contains("inline code delimiter") {
+            Some(
+                "Add a matching backtick delimiter before the end of the inline code span."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        Self {
+            message: error.message.clone(),
+            help,
+            offset,
+            line,
+            column,
+            line_text,
+        }
+    }
+
+    pub fn render(&self, path: Option<&str>) -> String {
+        let location = path
+            .map(|path| format!("{path}:{}:{}", self.line, self.column))
+            .unwrap_or_else(|| format!("line {}, column {}", self.line, self.column));
+        let line_number = self.line.to_string();
+        let gutter_width = line_number.len();
+        let caret_padding: String = self
+            .line_text
+            .chars()
+            .take(self.column.saturating_sub(1))
+            .map(|character| if character == '\t' { '\t' } else { ' ' })
+            .collect();
+        let mut rendered = format!(
+            "{location}: error: {}\n{line_number} | {}\n{:gutter_width$} | {caret_padding}^",
+            self.message, self.line_text, "",
+        );
+        if let Some(help) = &self.help {
+            rendered.push_str("\nhelp: ");
+            rendered.push_str(help);
+        }
+        rendered
+    }
+}
+
+pub fn diagnose_compile_error(source: &str, error: &CompileError) -> SourceDiagnostic {
+    SourceDiagnostic::from_compile_error(source, error)
+}
+
+pub fn lint_source(source: &str) -> Vec<SourceDiagnostic> {
+    match compile_inner(source) {
+        Ok(_) => Vec::new(),
+        Err(error) => vec![diagnose_compile_error(source, &error)],
+    }
+}
+
+pub fn format_compile_error(source: &str, error: &CompileError, path: Option<&str>) -> String {
+    diagnose_compile_error(source, error).render(path)
+}
+
+fn to_js_error(source: &str, error: CompileError) -> JsValue {
+    JsValue::from_str(&format_compile_error(source, &error, None))
 }
 
 /// Compile KML source to HTML (body snippet). Used by tests, the compile_kml binary, and callers that need Result rather than JsValue.
@@ -36,19 +132,26 @@ pub fn compile_inner_safe(source: &str) -> Result<String, CompileError> {
 fn compile_with(source: &str, safe: bool) -> Result<String, CompileError> {
     let spans = pre_lex(source)?;
     let (expanded, _adjusted_spans) = expand_macros(source, &spans);
-    let (frontmatter, blocks) = parse_blocks(&expanded)?;
-    let mut emitter = if safe { Emitter::new_safe() } else { Emitter::new() };
+    let (frontmatter, blocks) = parse_blocks(&expanded).map_err(|mut error| {
+        error.offset = original_source_offset(source, &spans, error.offset);
+        error
+    })?;
+    let mut emitter = if safe {
+        Emitter::new_safe()
+    } else {
+        Emitter::new()
+    };
     Ok(emitter.emit_html(&blocks, frontmatter.as_deref()))
 }
 
 #[wasm_bindgen]
 pub fn compile(source: &str) -> Result<String, JsValue> {
-    compile_inner(source).map_err(to_js_error)
+    compile_inner(source).map_err(|error| to_js_error(source, error))
 }
 
 #[wasm_bindgen]
 pub fn compile_safe(source: &str) -> Result<String, JsValue> {
-    compile_inner_safe(source).map_err(to_js_error)
+    compile_inner_safe(source).map_err(|error| to_js_error(source, error))
 }
 
 #[cfg(test)]
@@ -95,6 +198,34 @@ This is a new paragraph."#;
         );
         assert!(out.contains("<strong>"), "should have bold; got: {}", out);
         assert!(out.contains("<em>"), "should have italic; got: {}", out);
+    }
+
+    #[test]
+    fn test_repeated_hash_heading_levels() {
+        let source = r#"# Level one
+## Level two
+### Level three {#custom-three}
+#### Level four
+##### Level five
+###### Level six"#;
+        let out = compile_inner(source).expect("repeated-hash headings must compile");
+
+        for level in 1..=6 {
+            assert!(
+                out.contains(&format!("<h{level}")),
+                "expected h{level}; got: {out}"
+            );
+        }
+        assert!(
+            out.contains("<h3 id=\"custom-three\">Level three</h3>"),
+            "expected explicit heading ID on repeated-hash heading; got: {out}"
+        );
+    }
+
+    #[test]
+    fn test_repeated_hash_heading_level_must_not_exceed_six() {
+        let error = compile_inner("####### Too deep").expect_err("h7 must be rejected");
+        assert_eq!(error.message, "Heading level must be 1-6");
     }
 
     #[test]
@@ -202,6 +333,62 @@ This is a new paragraph."#;
                 && html.contains("<span class=\"kml-list-marker\">ii.</span>"),
             "expected alpha and roman ordered markers; got: {html}"
         );
+    }
+
+    #[test]
+    fn test_inferred_ordered_list_markers() {
+        let source = r#"1. first numeric
+2. second numeric
+3. third numeric
+= fourth numeric
+
+c) third alpha
+= fourth alpha
+
+- parent
+    i. first nested roman
+    ii. second nested roman
+"#;
+        let html = compile_inner(source).expect("inferred ordered markers must compile");
+
+        for marker in ["1.", "2.", "3.", "4.", "c)", "d)", "i.", "ii."] {
+            assert!(
+                html.contains(&format!("<span class=\"kml-list-marker\">{marker}</span>")),
+                "expected inferred marker {marker}; got: {html}"
+            );
+        }
+        assert!(
+            html.contains("<ul><li><p>parent</p><ol class=\"kml-ordered-list\">"),
+            "expected inferred ordered markers to work in nested lists; got: {html}"
+        );
+    }
+
+    #[test]
+    fn test_oversized_inferred_alpha_markers_remain_prose() {
+        let source = format!("{}. ordinary prose", "z".repeat(128));
+        let html = compile_inner(&source).expect("oversized prose label must not panic");
+        assert_eq!(html, format!("<p>{source}</p>"));
+    }
+
+    #[test]
+    fn test_maximum_ordered_counter_and_exhausted_continuation() {
+        let source = format!("{}. final representable item", usize::MAX);
+        let html = compile_inner(&source).expect("maximum marker must not overflow");
+        assert!(html.contains(&format!("{}.", usize::MAX)));
+        let source = format!("{source}\n= would overflow");
+        let error = compile_inner(&source).expect_err("counter overflow must report an error");
+        let diagnostic = diagnose_compile_error(&source, &error);
+        assert!(diagnostic
+            .message
+            .contains("counter exceeds the supported range"));
+        assert_eq!(diagnostic.line, 2);
+    }
+
+    #[test]
+    fn test_inferred_ordered_marker_requires_a_suffix() {
+        let html = compile_inner("1 is prose, not a list marker.")
+            .expect("a number without a marker suffix must remain prose");
+        assert_eq!(html, "<p>1 is prose, not a list marker.</p>");
     }
 
     #[test]
@@ -385,6 +572,96 @@ This is a new paragraph."#;
             out.contains("x^2"),
             "should contain math content; got: {}",
             out
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_floor_non_boundary_offsets() {
+        let source = "🙂 text";
+        for offset in 0..4 {
+            let error = CompileError {
+                message: "Invalid input".into(),
+                offset,
+            };
+            let diagnostic = diagnose_compile_error(source, &error);
+            assert_eq!(diagnostic.offset, 0);
+            assert_eq!(diagnostic.column, 1);
+        }
+    }
+
+    #[test]
+    fn test_block_diagnostics_map_expanded_macros_to_unicode_source() {
+        let source = "\\n\n\n| A | B |\n| --- | --- |\n|🙂| ^ |\n";
+        let error = compile_inner(source).expect_err("table merge must fail");
+        let diagnostic = diagnose_compile_error(source, &error);
+        assert_eq!(diagnostic.line, 5);
+        assert_eq!(diagnostic.column, 1);
+        assert_eq!(diagnostic.offset, source.find("|🙂|").unwrap());
+        assert_eq!(diagnostic.line_text, "|🙂| ^ |");
+        assert_eq!(lint_source(source), vec![diagnostic]);
+    }
+
+    #[test]
+    fn test_unclosed_inline_math_reports_the_original_line() {
+        let source = concat!(
+            "A malformed formula $x + y\n",
+            "ordinary prose follows.\n\n",
+            "$$\n",
+            "z = 1\n",
+            "$$\n",
+        );
+        let error = compile_inner(source).expect_err("unclosed inline math must fail");
+        let diagnostic = diagnose_compile_error(source, &error);
+
+        assert_eq!(error.offset, "A malformed formula ".len());
+        assert_eq!(diagnostic.line, 1);
+        assert_eq!(diagnostic.column, 21);
+        assert_eq!(diagnostic.line_text, "A malformed formula $x + y");
+        assert!(
+            diagnostic.message.contains("expected closing `$`"),
+            "diagnostic should name the missing delimiter: {diagnostic:?}"
+        );
+        assert!(
+            diagnostic.help.as_deref().unwrap_or("").contains("\\$"),
+            "diagnostic should explain how to escape a literal dollar: {diagnostic:?}"
+        );
+    }
+
+    #[test]
+    fn test_unclosed_bracket_inline_math_names_matching_delimiter() {
+        let source = "A malformed formula \\(x + y\nnext line";
+        let error = compile_inner(source).expect_err("unclosed inline math must fail");
+        let diagnostic = diagnose_compile_error(source, &error);
+
+        assert_eq!(diagnostic.line, 1);
+        assert_eq!(diagnostic.column, 21);
+        assert!(
+            diagnostic.message.contains("delimiter `\\(`")
+                && diagnostic.message.contains("closing `\\)`"),
+            "diagnostic should name matching bracket delimiters: {diagnostic:?}"
+        );
+        assert_eq!(
+            diagnostic.help.as_deref(),
+            Some("Close inline math with `\\)` on the same line.")
+        );
+    }
+
+    #[test]
+    fn test_math_delimiters_must_match_their_opening_form() {
+        let inline_source = "Mixed inline delimiters \\(x + y$\n";
+        let inline_error =
+            compile_inner(inline_source).expect_err("a dollar must not close bracket math");
+        assert!(
+            inline_error.message.contains("closing `\\)`"),
+            "diagnostic should retain the opener's delimiter form: {inline_error:?}"
+        );
+
+        let display_source = "\\[\nx + y\n$$";
+        let display_error =
+            compile_inner(display_source).expect_err("dollars must not close bracket display math");
+        assert!(
+            display_error.message.contains("closing `\\]`"),
+            "diagnostic should retain the opener's delimiter form: {display_error:?}"
         );
     }
 

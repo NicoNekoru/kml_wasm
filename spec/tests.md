@@ -23,7 +23,8 @@
 
 ````markdown
 - first item
-    =[a] nested item
+    a. inferred nested item
+    b. inferred continuation
     = continued nested item
     =[Problem {a}:i] verbose marker item
         ```python
@@ -39,7 +40,7 @@
   * Indentation consistency across nested lists and blocks.
   * Code and math blocks respecting list indentation.
   * Multilevel list parsing.
-  * Ordered-list continuations and verbose marker templates.
+  * Visible ordered markers, inferred continuations, and verbose marker templates.
 
 ---
 

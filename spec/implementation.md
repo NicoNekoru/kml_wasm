@@ -95,10 +95,10 @@ Block =
 Algorithm:
 1. If first line is `---`, consume until closing `---` as frontmatter.
 2. For each line, determine its indent level against the indent stack.
-3. Dispatch to sub-parsers based on the line's leading token or row shape (`#`, `-`, `>`, table rows, ` ``` `, `$$`, `\[`, or plain text).
+3. Dispatch to sub-parsers based on the line's leading token or row shape (`#`, `-`, an inferred ordered marker such as `1.`, `>`, table rows, ` ``` `, `$$`, `\[`, or plain text).
 4. Paragraph accumulates lines until a blank line or block-level token is encountered.
 5. List items push/pop the indent stack as depth changes.
-6. Ordered list parsing maintains a per-list marker state. Explicit markers such as `=[4]`, `=[a:i]`, `=[a):i]`, or `=[Problem {a}:i]` resolve the current item marker and reset the continuation template. Bare `=` renders the current template at the next value; at list start it defaults to arabic `1.`.
+6. Ordered list parsing maintains a per-list marker state. Visible markers such as `1.`, `c)`, or `iv.` infer a counter template. Explicit markers such as `=[4]`, `=[a:i]`, `=[a):i]`, or `=[Problem {a}:i]` do the same with additional control. Bare `=` renders the current template at the next value; at list start it defaults to arabic `1.`.
 7. Code and math blocks are consumed as opaque content — no further parsing inside them at this stage.
 8. Table parsing recognizes pipe-delimited Markdown rows with a dash delimiter row. Rows before the delimiter are table headers; multiple pre-delimiter rows create multi-row headers. Delimiter colons set per-column alignment.
 9. Table cell merge markers are resolved during block parsing. `>` and `<` extend the visible cell to the left, and `^` extends the visible cell above. Escaped `\>`, `\<`, and `\^` remain literal content. The resolved span grid must be rectangular, otherwise parsing fails.

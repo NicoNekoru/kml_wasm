@@ -11,10 +11,10 @@ This document is valid Kernel ML (KML) source. It demonstrates **every syntax fe
 
 # Headings
 
-Headings use `#` at the start of a line. The default is level 1.
-
+Headings use one to six `#` characters at the start of a line. The number of hashes selects the level.
 # One hash is level 1
-
+## Two hashes are level 2
+### Three hashes are level 3
 We support **explicit level numbers** so numbering is stable: `#[n]` means "heading at level n".
 
 #[1] First-level heading (same as #)
@@ -129,12 +129,12 @@ Bracket display math can also split paragraph text: before \[a^2 + b^2 = c^2\] a
 
 # Lists
 
-**Unordered lists:** line starts with `- ` (dash and space). **Ordered lists:** `=` continues the current ordered marker. Use `=[1]`, `=[a]`, `=[A]`, `=[i]`, or `=[I]` to set numeric, alphabetic, or roman markers; add `:value` to start elsewhere, as in `=[a:i]`. Verbose markers use one counter slot, such as `=[Problem {a}:i]`. The **first nested item** sets the **file-wide indent unit** (e.g. 4 spaces); later inconsistent indentation is a compile-time error. At each depth, that many indent units define the "line start," so you can nest code blocks, display math, and sub-lists.
+**Unordered lists:** line starts with `- ` (dash and space). **Ordered lists:** visible markers such as `1.`, `a)`, or `iv.` infer their continuation template, while `=` continues the current ordered marker. Use `=[1]`, `=[a]`, `=[A]`, `=[i]`, or `=[I]` to set numeric, alphabetic, or roman markers explicitly; add `:value` to start elsewhere, as in `=[a:i]`. Verbose markers use one counter slot, such as `=[Problem {a}:i]`. The **first nested item** sets the **file-wide indent unit** (e.g. 4 spaces); later inconsistent indentation is a compile-time error. At each depth, that many indent units define the "line start," so you can nest code blocks, display math, and sub-lists.
 
 - first unordered item
 - second item
-    =[a] nested ordered (alphabetic)
-    = second at same depth
+    a. nested ordered (alphabetic, inferred)
+    b. second at same depth
     =[4] explicit numeric jump
         - deeply nested bullet
         ```python

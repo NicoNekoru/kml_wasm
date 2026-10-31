@@ -26,6 +26,52 @@ pub struct CompileError {
     pub offset: usize,
 }
 
+fn delimiter_for_mode(
+    source: &str,
+    span_start: usize,
+    mode: Mode,
+    code_inline_len: usize,
+) -> (&'static str, String, &'static str) {
+    match mode {
+        Mode::MathInline if source[span_start..].starts_with("\\(") => {
+            ("inline math", "\\(".to_string(), "\\)")
+        }
+        Mode::MathInline => ("inline math", "$".to_string(), "$"),
+        Mode::MathDisplay if source[span_start..].starts_with("\\[") => {
+            ("display math", "\\[".to_string(), "\\]")
+        }
+        Mode::MathDisplay => ("display math", "$$".to_string(), "$$"),
+        Mode::CodeInline => (
+            "inline code",
+            "`".repeat(code_inline_len),
+            if code_inline_len == 1 { "`" } else { "``" },
+        ),
+        Mode::CodeDisplay => ("code fence", "```".to_string(), "```"),
+        Mode::Normal => ("region", String::new(), ""),
+    }
+}
+
+fn unclosed_region_error(
+    source: &str,
+    span_start: usize,
+    mode: Mode,
+    code_inline_len: usize,
+    before_line_break: bool,
+) -> CompileError {
+    let (region, opening, expected) = delimiter_for_mode(source, span_start, mode, code_inline_len);
+    let boundary = if before_line_break {
+        " before the end of the line"
+    } else {
+        ""
+    };
+    CompileError {
+        message: format!(
+            "Unclosed {region} delimiter `{opening}`{boundary}; expected closing `{expected}`"
+        ),
+        offset: span_start,
+    }
+}
+
 fn count_run_backticks(s: &str, byte_start: usize) -> usize {
     let mut count = 0;
     for (_, c) in s[byte_start..].char_indices() {
@@ -159,7 +205,23 @@ pub fn pre_lex(source: &str) -> Result<Vec<Span>, CompileError> {
                 i += c_len;
             }
             Mode::MathInline => {
-                if rest.starts_with("\\)") && !is_escaped_at(source, i) {
+                // Inline math is deliberately line-scoped (the language spec's
+                // `$...$` / `\\(...\\)` forms do not span newlines). Failing
+                // here points at the actual missing delimiter instead of
+                // letting a later `$$` display block accidentally rebalance the
+                // scanner and reporting a misleading error hundreds of lines
+                // away.
+                if c == '\n' {
+                    return Err(unclosed_region_error(
+                        source,
+                        span_start,
+                        mode,
+                        code_inline_len,
+                        true,
+                    ));
+                }
+                let bracket_delimited = source[span_start..].starts_with("\\(");
+                if bracket_delimited && rest.starts_with("\\)") && !is_escaped_at(source, i) {
                     do_end_span(
                         &mut spans,
                         &mut span_start,
@@ -170,7 +232,7 @@ pub fn pre_lex(source: &str) -> Result<Vec<Span>, CompileError> {
                     i += 2;
                     continue;
                 }
-                if c == '$' && !is_escaped_at(source, i) {
+                if !bracket_delimited && c == '$' && !is_escaped_at(source, i) {
                     let next_pos = i + c_len;
                     if next_pos < n {
                         let next_ch = peek_non_space(source, next_pos);
@@ -200,7 +262,8 @@ pub fn pre_lex(source: &str) -> Result<Vec<Span>, CompileError> {
                 i += c_len;
             }
             Mode::MathDisplay => {
-                if rest.starts_with("\\]") && !is_escaped_at(source, i) {
+                let bracket_delimited = source[span_start..].starts_with("\\[");
+                if bracket_delimited && rest.starts_with("\\]") && !is_escaped_at(source, i) {
                     do_end_span(
                         &mut spans,
                         &mut span_start,
@@ -211,7 +274,7 @@ pub fn pre_lex(source: &str) -> Result<Vec<Span>, CompileError> {
                     i += 2;
                     continue;
                 }
-                if rest.starts_with("$$") && !is_escaped_at(source, i) {
+                if !bracket_delimited && rest.starts_with("$$") && !is_escaped_at(source, i) {
                     do_end_span(
                         &mut spans,
                         &mut span_start,
@@ -278,10 +341,13 @@ pub fn pre_lex(source: &str) -> Result<Vec<Span>, CompileError> {
     }
 
     if mode != Mode::Normal {
-        return Err(CompileError {
-            message: format!("Unclosed {:?} region", mode),
-            offset: span_start,
-        });
+        return Err(unclosed_region_error(
+            source,
+            span_start,
+            mode,
+            code_inline_len,
+            false,
+        ));
     }
     if span_start < n {
         spans.push(Span {
