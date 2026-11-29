@@ -877,16 +877,32 @@ title: x
         let source = "A claim^[Source: [doc](https://example.com/doc)].";
         let html = compile_inner(source).expect("footnote must compile");
         assert!(
-            html.contains("Source: [doc](https://example.com/doc)"),
-            "footer should contain full note text"
+            html.contains(
+                "claim<sup class=\"sn-ref\" id=\"fnref-1\">1</sup>\
+                 <span class=\"sidenote\" id=\"fn-1\" role=\"note\">\
+                 <span class=\"sn-num\">1</span> Source: \
+                 <a href=\"https://example.com/doc\">doc</a></span>."
+            ),
+            "note should render inline as markup right after its ref; got: {html}"
         );
-        assert!(html.contains("fn-1"), "footer should have fn id");
-        assert!(html.contains("fnref-1"), "footer should have back ref");
         assert!(
-            html.contains("footnote-back"),
-            "footer should have back link class"
+            !html.contains("<footer"),
+            "no end-of-document list; got: {html}"
         );
-        assert!(html.contains("↩"), "footer should have back link character");
+    }
+
+    #[test]
+    fn test_footnote_separate_href_links_note() {
+        let html = compile_inner("a^[First *note*](https://a.example) b^[Plain]")
+            .expect("footnotes must compile");
+        assert!(
+            html.contains("<a href=\"https://a.example\">First <em>note</em></a></span>"),
+            "separate href should link the whole note; got: {html}"
+        );
+        assert!(
+            html.contains("<span class=\"sn-num\">2</span> Plain</span>"),
+            "notes should number in document order; got: {html}"
+        );
     }
 
     #[test]
@@ -967,7 +983,7 @@ title: x
         let safe = compile_inner_safe(source).expect("safe compile");
         assert!(
             !safe.to_lowercase().contains("javascript:"),
-            "safe mode should drop javascript: in footnote backlink; got: {safe}"
+            "safe mode should drop javascript: in footnote link; got: {safe}"
         );
         let unsafe_html = compile_inner(source).expect("unsafe compile");
         assert!(

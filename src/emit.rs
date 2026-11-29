@@ -54,7 +54,8 @@ fn is_safe_lang(lang: &str) -> bool {
 }
 
 pub struct Emitter {
-    footnote_table: Vec<(String, String)>,
+    /// Footnotes emitted so far; numbers run in document order.
+    footnote_count: usize,
     heading_ids: HashMap<String, String>,
     safe: bool,
 }
@@ -62,7 +63,7 @@ pub struct Emitter {
 impl Emitter {
     pub fn new() -> Self {
         Self {
-            footnote_table: Vec::new(),
+            footnote_count: 0,
             heading_ids: HashMap::new(),
             safe: false,
         }
@@ -73,7 +74,7 @@ impl Emitter {
     /// untrusted sources.
     pub fn new_safe() -> Self {
         Self {
-            footnote_table: Vec::new(),
+            footnote_count: 0,
             heading_ids: HashMap::new(),
             safe: true,
         }
@@ -88,37 +89,13 @@ impl Emitter {
     }
 
     pub fn emit_html(&mut self, blocks: &[Block], _frontmatter: Option<&str>) -> String {
-        self.footnote_table.clear();
+        self.footnote_count = 0;
         self.heading_ids.clear();
-        let body: String = blocks
+        blocks
             .iter()
             .map(|b| self.emit_block(b))
             .collect::<Vec<_>>()
-            .join("\n");
-        let mut out = body;
-        if !self.footnote_table.is_empty() {
-            out += "\n<footer class=\"footnotes\">\n<ol>\n";
-            for (i, (note, href)) in self.footnote_table.iter().enumerate() {
-                let num = i + 1;
-                let safe_href = self.render_href(href);
-                let link_part = if safe_href.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " <a href=\"{}\">{}</a>",
-                        escape_html(safe_href.as_ref()),
-                        escape_html(safe_href.as_ref())
-                    )
-                };
-                out += &format!(
-                    "<li id=\"fn-{num}\">{}{} <a href=\"#fnref-{num}\" class=\"footnote-back\">↩</a></li>\n",
-                    escape_html(note),
-                    link_part
-                );
-            }
-            out += "</ol>\n</footer>\n";
-        }
-        out
+            .join("\n")
     }
 
     fn emit_block(&mut self, block: &Block) -> String {
@@ -289,6 +266,34 @@ impl Emitter {
         format!("<{tag}{attrs}>{inner}</{tag}>")
     }
 
+    /// A footnote's note is inline markup. Its href is either the note's own
+    /// first link or a separate `(url)`, which links the whole note.
+    fn emit_note_body(&mut self, note: &str, href: &str) -> String {
+        let inlines = parse_inline(note).unwrap_or_else(|_| {
+            vec![Inline::Text {
+                content: note.to_string(),
+            }]
+        });
+        let note_hrefs: Vec<&str> = inlines
+            .iter()
+            .filter_map(|inl| match inl {
+                Inline::Link { href, .. } => Some(href.as_str()),
+                _ => None,
+            })
+            .collect();
+        let body: String = inlines.iter().map(|inl| self.emit_inline(inl)).collect();
+        if href.is_empty() || note_hrefs.contains(&href) {
+            return body;
+        }
+        let safe_href = escape_html(self.render_href(href).as_ref());
+        if !note_hrefs.is_empty() {
+            // Links can't nest, so a second target follows the note.
+            format!("{body} <a href=\"{safe_href}\">{safe_href}</a>")
+        } else {
+            format!("<a href=\"{safe_href}\">{body}</a>")
+        }
+    }
+
     fn emit_inline(&mut self, inline: &Inline) -> String {
         match inline {
             Inline::Text { content } => escape_html(content),
@@ -317,10 +322,13 @@ impl Emitter {
                 )
             }
             Inline::Footnote { note, href } => {
-                let num = self.footnote_table.len() + 1;
-                self.footnote_table.push((note.clone(), href.clone()));
+                self.footnote_count += 1;
+                let num = self.footnote_count;
                 format!(
-                    "<sup class=\"footnote-ref\"><a href=\"#fn-{num}\" id=\"fnref-{num}\">{num}</a></sup>"
+                    "<sup class=\"sn-ref\" id=\"fnref-{num}\">{num}</sup>\
+                     <span class=\"sidenote\" id=\"fn-{num}\" role=\"note\">\
+                     <span class=\"sn-num\">{num}</span> {}</span>",
+                    self.emit_note_body(note, href)
                 )
             }
             Inline::Superscript { content } => format!("<sup>{}</sup>", escape_html(content)),

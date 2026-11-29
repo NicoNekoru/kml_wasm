@@ -73,8 +73,9 @@ Important cases:
     - Braces must be balanced; `\{` and `\}` are allowed.  
 * /\^\[(.*?)\]\((.*?)\)/ -- (text^[note](url)) for footnotes/citations
     * NOTE: Citations automatically order/enumerate
-    * NOTE: As an implementation detail which doesn't matter too much for now: for our particular rendering/compilation, the note is sticky on the footer of the screen, so long as the footnoted item is visible and we have not reached the actual end of the document.
-    * NOTE: Perhaps we will use a proper bibliography with bibtex citation formats later on. For now, just enumerated arabic superscripts with href like ^[[1](href)] with a consolidated bibliography that is an ordered list of urls at the end.
+    * NOTE: The note is inline markup. A separate `(url)` links the whole note; without one, links inside the note stand on their own.
+    * NOTE: Each note is emitted right after its superscript as `<span class="sidenote">`. The site floats it into the margin beside the line on wide screens and shows it as a block under the line on narrow ones. There is no end-of-document list.
+    * NOTE: Perhaps we will use a proper bibliography with bibtex citation formats later on.
 * /\\\((.*?)\\\)|\$(.*?)\$/ -- (\(text\) or $text$) for inline math environments
     - Inline math is line-scoped. Its closing `$` or `\)` must occur before the
       next line break; otherwise compilation fails at the opening delimiter.

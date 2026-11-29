@@ -83,7 +83,7 @@ If the opening fence is indented (e.g. inside a list),
 
 Plain brackets are text unless followed by URL parentheses: [not a link]. To write literal link-shaped text, escape the closing bracket: [not a link\](https://example.com).
 
-**Footnotes / citations:** `^[note text](url)`. They are **auto-numbered** in document order. Output is typically a superscript link to the note; a consolidated list of notes (bibliography) appears at the end. Example: a claim^[Source: [doc](https://example.com/doc)] and another^[Second note](https://example.com/two).
+**Footnotes / citations:** `^[note text](url)`. They are **auto-numbered** in document order. Each note renders as a sidenote beside its line (or under it on narrow screens). Example: a claim^[Source: [doc](https://example.com/doc)] and another^[Second note](https://example.com/two).
 
 ---
 

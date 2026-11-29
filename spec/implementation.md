@@ -146,6 +146,6 @@ Walks the AST looking for `DisplayMath`, `InlineMath`, and `CodeBlock` nodes. Fo
 
 Single recursive AST walk. Maintains two global tables built during the walk:
 - `heading_table: Map<id, slug>` — populated on `Heading` nodes.
-- `footnote_table: [ { note, href } ]` — populated in order of encounter on `Footnote` nodes.
+- `footnote_count` — footnotes are numbered in order of encounter and each note is emitted in place, right after its superscript, as a `.sidenote` span.
 
-Emission rules are straightforward node-to-tag mappings. After the full walk, appends the bibliography as an ordered list and the frontmatter metadata as appropriate `<meta>` tags.
+Emission rules are straightforward node-to-tag mappings. Frontmatter metadata becomes the appropriate `<meta>` tags.
