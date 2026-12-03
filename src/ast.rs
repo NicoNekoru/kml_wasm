@@ -1,11 +1,15 @@
 //! AST types for Kernel ML / KML (see `spec/implementation.md`).
 
+use crate::wiki::WikiLink;
+
 #[derive(Debug, Clone)]
 pub enum Block {
     Heading {
         level: u8,
         id: Option<String>,
+        /// Source text, from which the default ID is made.
         text: String,
+        inlines: Vec<Inline>,
     },
     Paragraph {
         inlines: Vec<Inline>,
@@ -70,10 +74,75 @@ pub enum Inline {
     LineBreak,
     Bold { children: Vec<Inline> },
     Italic { children: Vec<Inline> },
+    Mark { children: Vec<Inline> },
     Code { content: String },
     InlineMath { content: String },
     Link { text: String, href: String },
-    Footnote { note: String, href: String },
+    WikiLink { link: WikiLink },
+    Footnote { note: Vec<Inline>, href: String },
     Superscript { content: String },
     Subscript { content: String },
+}
+
+/// Call `visit` on every internal link in `blocks`, in document order.
+pub fn visit_links(blocks: &mut [Block], visit: &mut dyn FnMut(&mut WikiLink)) {
+    for block in blocks {
+        match block {
+            Block::Heading { inlines, .. } | Block::Paragraph { inlines } => {
+                visit_inline_links(inlines, visit);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    visit_links(&mut item.blocks, visit);
+                }
+            }
+            Block::Blockquote { blocks } => visit_links(blocks, visit),
+            Block::Table { rows, .. } => {
+                for cell in rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    visit_inline_links(&mut cell.inlines, visit);
+                }
+            }
+            Block::CodeBlock { .. } | Block::DisplayMath { .. } | Block::HtmlBlock { .. } => {}
+        }
+    }
+}
+
+pub fn visit_inline_links(inlines: &mut [Inline], visit: &mut dyn FnMut(&mut WikiLink)) {
+    for inline in inlines {
+        match inline {
+            Inline::WikiLink { link } => visit(link),
+            Inline::Bold { children } | Inline::Italic { children } | Inline::Mark { children } => {
+                visit_inline_links(children, visit);
+            }
+            Inline::Footnote { note, .. } => visit_inline_links(note, visit),
+            Inline::Text { .. }
+            | Inline::LineBreak
+            | Inline::Code { .. }
+            | Inline::InlineMath { .. }
+            | Inline::Link { .. }
+            | Inline::Superscript { .. }
+            | Inline::Subscript { .. } => {}
+        }
+    }
+}
+
+/// The text a reader sees, without markup or footnotes.
+pub fn plain_text(inlines: &[Inline]) -> String {
+    inlines
+        .iter()
+        .map(|inline| match inline {
+            Inline::Text { content }
+            | Inline::Code { content }
+            | Inline::InlineMath { content }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content } => content.clone(),
+            Inline::LineBreak => " ".to_string(),
+            Inline::Bold { children } | Inline::Italic { children } | Inline::Mark { children } => {
+                plain_text(children)
+            }
+            Inline::Link { text, .. } => text.clone(),
+            Inline::WikiLink { link } => link.label.clone().unwrap_or_else(|| link.default_text()),
+            Inline::Footnote { .. } => String::new(),
+        })
+        .collect()
 }

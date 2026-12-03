@@ -1,23 +1,52 @@
 //! Block parser: consumes expanded source line-by-line.
 //! Frontmatter, headings, lists, blockquotes, code blocks, display math, paragraphs.
 
-use crate::ast::{Block, Inline, ListItem, TableAlignment, TableCell, TableRow};
+use crate::ast::{visit_links, Block, Inline, ListItem, TableAlignment, TableCell, TableRow};
 use crate::escape::{find_unescaped_sequence, is_escaped_at};
-use crate::inline::parse_inline;
-use crate::prelex::CompileError;
+use crate::inline::{map_link_ranges, parse_inline, parse_nested};
+use crate::options::Syntax;
+use crate::prelex::{match_region, CompileError, SpanKind};
+use crate::wiki::WikiLink;
+use std::ops::{Deref, Range};
 use std::result::Result;
 
-pub fn parse_blocks(source: &str) -> Result<(Option<String>, Vec<Block>), CompileError> {
-    parse_blocks_inner(source, true)
+/// The lines of the text being parsed, as slices of it, and how to parse them.
+struct Lines<'a> {
+    lines: Vec<&'a str>,
+    syntax: Syntax,
+}
+
+impl<'a> Deref for Lines<'a> {
+    type Target = [&'a str];
+
+    fn deref(&self) -> &Self::Target {
+        &self.lines
+    }
+}
+
+pub fn parse_blocks(
+    source: &str,
+    syntax: Syntax,
+) -> Result<(Option<String>, Vec<Block>), CompileError> {
+    parse_blocks_inner(source, true, syntax)
+}
+
+/// Parse source that cannot start with frontmatter, where `---` is plain text.
+pub(crate) fn parse_body_blocks(source: &str, syntax: Syntax) -> Result<Vec<Block>, CompileError> {
+    parse_blocks_inner(source, false, syntax).map(|(_frontmatter, blocks)| blocks)
 }
 
 fn parse_blocks_inner(
     source: &str,
     allow_frontmatter: bool,
+    syntax: Syntax,
 ) -> Result<(Option<String>, Vec<Block>), CompileError> {
     let mut blocks = Vec::new();
     let mut frontmatter = None;
-    let lines: Vec<&str> = source.lines().collect();
+    let lines = Lines {
+        lines: source.lines().collect(),
+        syntax,
+    };
     let mut i = 0;
 
     if allow_frontmatter {
@@ -71,50 +100,24 @@ fn parse_blocks_inner(
             i = next;
             continue;
         }
-        // Display math:
-        // - Single-line $$...$$ (possibly indented, e.g. inside a list)
-        // - Multi-line $$ on its own lines, or \[ ... \] form
-        if trimmed.starts_with("$$") {
-            if let Some(close_idx) = find_unescaped_sequence(trimmed, 2, "$$") {
-                let content = trimmed[2..close_idx].trim().to_string();
-                blocks.push(Block::DisplayMath { content });
-                let tail = trimmed[close_idx + 2..].trim();
-                if !tail.is_empty() {
-                    blocks.extend(parse_paragraph_text(tail)?);
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if trimmed.starts_with("\\[") {
-            if let Some(close_idx) = find_unescaped_sequence(trimmed, 2, "\\]") {
-                let content = trimmed[2..close_idx].trim().to_string();
-                blocks.push(Block::DisplayMath { content });
-                let tail = trimmed[close_idx + 2..].trim();
-                if !tail.is_empty() {
-                    blocks.extend(parse_paragraph_text(tail)?);
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if trimmed.starts_with("$$") || trimmed.starts_with("\\[") {
-            let (block, next) = parse_display_math(&lines, i)?;
-            blocks.push(block);
+        if starts_display_math(trimmed) {
+            let (math_blocks, next) = parse_display_math(&lines, i)?;
+            blocks.extend(math_blocks);
             i = next;
             continue;
         }
         if let Some((level, id, text)) = parse_heading(trimmed) {
             if !(1..=6).contains(&level) {
-                return Err(CompileError {
-                    message: "Heading level must be 1-6".into(),
-                    offset: 0,
-                });
+                return Err(CompileError::new(
+                    "Heading level must be 1-6",
+                    source_offset(&lines, trimmed),
+                ));
             }
             blocks.push(Block::Heading {
                 level,
                 id,
                 text: text.to_string(),
+                inlines: parse_nested(text, source_offset(&lines, text), syntax),
             });
             i += 1;
             continue;
@@ -142,7 +145,7 @@ fn parse_blocks_inner(
     Ok((frontmatter, blocks))
 }
 
-fn is_blockquote_marker(trimmed: &str) -> bool {
+pub(crate) fn is_blockquote_marker(trimmed: &str) -> bool {
     strip_blockquote_marker(trimmed).is_some()
 }
 
@@ -150,18 +153,13 @@ fn strip_blockquote_marker(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     let after_marker = trimmed.strip_prefix('>')?;
     if after_marker.is_empty() {
-        return Some("");
+        return Some(after_marker);
     }
-    let first = after_marker.chars().next()?;
-    if first == ' ' || first == '\t' {
-        Some(&after_marker[first.len_utf8()..])
-    } else {
-        None
-    }
+    after_marker.strip_prefix([' ', '\t'])
 }
 
 fn parse_blockquote(
-    lines: &[&str],
+    lines: &Lines,
     start: usize,
     min_indent: usize,
 ) -> Result<(Block, usize), CompileError> {
@@ -176,23 +174,25 @@ fn parse_blockquote(
         let Some(inner) = strip_blockquote_marker(line) else {
             break;
         };
-        inner_lines.push(inner.to_string());
+        inner_lines.push(inner);
         i += 1;
     }
 
     if inner_lines.is_empty() {
         return Err(CompileError {
             message: "Empty blockquote".into(),
-            offset: byte_offset_from_lines(lines, start, 0),
+            offset: source_offset(lines, lines[start]),
         });
     }
 
-    let source = inner_lines.join("\n");
-    let (_frontmatter, blocks) = parse_blocks_inner(&source, false)?;
+    let blocks = map_blocks(
+        parse_body_blocks(&inner_lines.join("\n"), lines.syntax),
+        |at| joined_source_offset(lines, &inner_lines, at),
+    )?;
     Ok((Block::Blockquote { blocks }, i))
 }
 
-fn parse_code_block(lines: &[&str], start: usize) -> Result<(Block, usize), CompileError> {
+fn parse_code_block(lines: &Lines, start: usize) -> Result<(Block, usize), CompileError> {
     let open = lines[start];
     let indent_len = open.len() - open.trim_start().len();
     let lang = open.trim()[3..].trim();
@@ -241,13 +241,13 @@ fn parse_code_block(lines: &[&str], start: usize) -> Result<(Block, usize), Comp
         content.push(line);
         i += 1;
     }
-    Err(CompileError {
-        message: "Unclosed code block".into(),
-        offset: 0,
-    })
+    Err(CompileError::new(
+        "Unclosed code block",
+        source_offset(lines, open.trim_start()),
+    ))
 }
 
-fn parse_html_fence_block(lines: &[&str], start: usize) -> Result<(Block, usize), CompileError> {
+fn parse_html_fence_block(lines: &Lines, start: usize) -> Result<(Block, usize), CompileError> {
     let mut i = start + 1;
     let mut parts: Vec<String> = Vec::new();
     while i < lines.len() {
@@ -262,42 +262,36 @@ fn parse_html_fence_block(lines: &[&str], start: usize) -> Result<(Block, usize)
         parts.push(lines[i].to_string());
         i += 1;
     }
-    Err(CompileError {
-        message: "Unclosed :::html fence (expected closing ::: on its own line)".into(),
-        offset: 0,
-    })
+    Err(CompileError::new(
+        "Unclosed :::html fence (expected closing ::: on its own line)",
+        source_offset(lines, lines[start].trim_start()),
+    ))
 }
 
-fn parse_display_math(lines: &[&str], start: usize) -> Result<(Block, usize), CompileError> {
-    let open = lines[start].trim();
-    let is_bracket = open.starts_with("\\[");
-    let mut content = Vec::new();
-    let mut i = start + 1;
-    while i < lines.len() {
-        let line = lines[i];
-        if is_bracket && line.trim() == "\\]" {
-            return Ok((
-                Block::DisplayMath {
-                    content: content.join("\n").trim().to_string(),
-                },
-                i + 1,
-            ));
-        }
-        if !is_bracket && line.trim() == "$$" {
-            return Ok((
-                Block::DisplayMath {
-                    content: content.join("\n").trim().to_string(),
-                },
-                i + 1,
-            ));
-        }
-        content.push(line);
-        i += 1;
+pub(crate) fn starts_display_math(trimmed: &str) -> bool {
+    trimmed.starts_with("$$") || trimmed.starts_with("\\[")
+}
+
+/// Index of the line that closes the display math opening `lines[start]`.
+pub(crate) fn display_math_last_line(lines: &[&str], start: usize) -> Option<usize> {
+    let open = lines[start].trim_start();
+    let close = if open.starts_with("$$") { "$$" } else { "\\]" };
+    if find_unescaped_sequence(open, 2, close).is_some() {
+        return Some(start);
     }
-    Err(CompileError {
-        message: "Unclosed display math".into(),
-        offset: byte_offset_from_lines(lines, start, 0),
-    })
+    (start + 1..lines.len()).find(|&i| find_unescaped_sequence(lines[i], 0, close).is_some())
+}
+
+/// Parse the lines that display math covers. Text after the closing delimiter
+/// on its line becomes a paragraph.
+fn parse_display_math(lines: &Lines, start: usize) -> Result<(Vec<Block>, usize), CompileError> {
+    let last = display_math_last_line(lines, start).ok_or_else(|| {
+        CompileError::new(
+            "Unclosed display math",
+            source_offset(lines, lines[start].trim_start()),
+        )
+    })?;
+    Ok((parse_text(lines, &lines[start..=last])?, last + 1))
 }
 
 fn parse_heading(line: &str) -> Option<(u8, Option<String>, &str)> {
@@ -328,27 +322,57 @@ fn parse_heading(line: &str) -> Option<(u8, Option<String>, &str)> {
 }
 
 /// Leading spaces count (indentation).
-fn leading_spaces(line: &str) -> usize {
+pub(crate) fn leading_spaces(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// Approximate byte offset in the original source given line/column in the
-/// `lines` view used by `parse_blocks`. Assumes one `\n` between lines.
-fn byte_offset_from_lines(lines: &[&str], line_idx: usize, col: usize) -> usize {
-    let mut offset = 0usize;
-    for (i, line) in lines.iter().enumerate() {
-        if i == line_idx {
-            break;
+/// Byte offset of `part` in the source. `part` must be a slice of one of
+/// `lines`, which are themselves slices of the source, so its address gives its
+/// position exactly, whatever the line endings were.
+fn source_offset(lines: &Lines, part: &str) -> usize {
+    let source_start = lines.first().map_or(0, |line| line.as_ptr() as usize);
+    (part.as_ptr() as usize).saturating_sub(source_start)
+}
+
+/// Translate an offset in `parts.join("\n")` to a source offset. Each part must
+/// be a slice of one of `lines`.
+fn joined_source_offset(lines: &Lines, parts: &[&str], offset: usize) -> usize {
+    let mut remaining = offset;
+    for part in parts {
+        if remaining <= part.len() {
+            return source_offset(lines, part) + remaining;
         }
-        offset += line.len() + 1; // +1 for '\n'
+        remaining -= part.len() + 1;
     }
-    offset + col
+    parts
+        .last()
+        .map_or(0, |part| source_offset(lines, part) + part.len())
+}
+
+/// Translate the error, or the link ranges, of parsed inline text to the source.
+fn map_inlines(
+    result: Result<Vec<Inline>, CompileError>,
+    map: impl Fn(usize) -> usize,
+) -> Result<Vec<Inline>, CompileError> {
+    let mut inlines = result.map_err(|error| error.map_offset(&map))?;
+    map_link_ranges(&mut inlines, map);
+    Ok(inlines)
+}
+
+/// Like [`map_inlines`], for blocks.
+fn map_blocks(
+    result: Result<Vec<Block>, CompileError>,
+    map: impl Fn(usize) -> usize,
+) -> Result<Vec<Block>, CompileError> {
+    let mut blocks = result.map_err(|error| error.map_offset(&map))?;
+    visit_links(&mut blocks, &mut |link| link.map_range(&map));
+    Ok(blocks)
 }
 
 #[derive(Debug, Clone)]
-struct RawTableRow {
+struct RawTableRow<'a> {
     source_line: usize,
-    cells: Vec<String>,
+    cells: Vec<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,15 +410,15 @@ impl MutableTableCell {
     }
 }
 
-fn parse_table(lines: &[&str], start: usize) -> Result<Option<(Block, usize)>, CompileError> {
+fn parse_table(lines: &Lines, start: usize) -> Result<Option<(Block, usize)>, CompileError> {
     let Some(delimiter_idx) = find_table_delimiter(lines, start) else {
         return Ok(None);
     };
 
-    let delimiter_cells = split_table_row(lines[delimiter_idx]);
+    let delimiter_cells = split_table_row(lines[delimiter_idx], lines.syntax);
     let alignments = parse_table_delimiter(&delimiter_cells).ok_or_else(|| CompileError {
         message: "Invalid table delimiter row".into(),
-        offset: byte_offset_from_lines(lines, delimiter_idx, 0),
+        offset: source_offset(lines, lines[delimiter_idx]),
     })?;
     let width = alignments.len();
 
@@ -406,7 +430,7 @@ fn parse_table(lines: &[&str], start: usize) -> Result<Option<(Block, usize)>, C
 
     let mut next = delimiter_idx + 1;
     while next < lines.len() {
-        if lines[next].trim().is_empty() || !is_table_row_like(lines[next]) {
+        if lines[next].trim().is_empty() || !is_table_row_like(lines[next], lines.syntax) {
             break;
         }
         raw_rows.push(parse_table_row(lines, next, width)?);
@@ -425,13 +449,13 @@ fn parse_table(lines: &[&str], start: usize) -> Result<Option<(Block, usize)>, C
     Ok(Some((Block::Table { rows, header_rows }, next)))
 }
 
-fn find_table_delimiter(lines: &[&str], start: usize) -> Option<usize> {
+fn find_table_delimiter(lines: &Lines, start: usize) -> Option<usize> {
     let mut i = start;
     while i < lines.len() {
-        if lines[i].trim().is_empty() || !is_table_row_like(lines[i]) {
+        if lines[i].trim().is_empty() || !is_table_row_like(lines[i], lines.syntax) {
             break;
         }
-        let cells = split_table_row(lines[i]);
+        let cells = split_table_row(lines[i], lines.syntax);
         if i > start && parse_table_delimiter(&cells).is_some() {
             return Some(i);
         }
@@ -440,12 +464,12 @@ fn find_table_delimiter(lines: &[&str], start: usize) -> Option<usize> {
     None
 }
 
-fn parse_table_row(
-    lines: &[&str],
+fn parse_table_row<'a>(
+    lines: &Lines<'a>,
     line_idx: usize,
     width: usize,
-) -> Result<RawTableRow, CompileError> {
-    let cells = split_table_row(lines[line_idx]);
+) -> Result<RawTableRow<'a>, CompileError> {
+    let cells = split_table_row(lines[line_idx], lines.syntax);
     if cells.len() != width {
         return Err(CompileError {
             message: format!(
@@ -453,7 +477,7 @@ fn parse_table_row(
                 cells.len(),
                 width
             ),
-            offset: byte_offset_from_lines(lines, line_idx, 0),
+            offset: source_offset(lines, lines[line_idx]),
         });
     }
     Ok(RawTableRow {
@@ -462,39 +486,44 @@ fn parse_table_row(
     })
 }
 
-fn is_table_row_like(line: &str) -> bool {
-    split_table_row(line).len() >= 2
+/// A one-cell row needs both outer pipes to tell it apart from prose.
+fn is_table_row_like(line: &str, syntax: Syntax) -> bool {
+    match split_table_row(line, syntax).len() {
+        0 => false,
+        1 => starts_with_table_pipe(line) && ends_with_table_pipe(line),
+        _ => true,
+    }
 }
 
-fn split_table_row(line: &str) -> Vec<String> {
+fn split_table_row(line: &str, syntax: Syntax) -> Vec<&str> {
     let mut cells = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
-    let mut code_run: Option<usize> = None;
 
-    while i < line.len() {
-        let c = line[i..].chars().next().unwrap();
-        if c == '`' && !is_escaped_at(line, i) {
-            let run = count_char_run(line, i, '`');
-            if code_run == Some(run) {
-                code_run = None;
-            } else if code_run.is_none() {
-                code_run = Some(run);
+    while let Some(c) = line[i..].chars().next() {
+        // Pipes inside code, math and internal links belong to the cell. A
+        // region that does not close on this line takes the rest of it.
+        match match_region(line, i) {
+            Ok(Some(region)) => {
+                i = region.end;
+                continue;
             }
-            i += byte_len_char_run(line, i, run);
-            continue;
+            Ok(None) => {}
+            Err(_) => break,
         }
-
-        if c == '|' && code_run.is_none() && !is_escaped_at(line, i) {
-            cells.push(line[start..i].to_string());
-            i += c.len_utf8();
-            start = i;
-            continue;
+        if syntax.wiki_links && !is_escaped_at(line, i) {
+            if let Some(link) = WikiLink::match_at(line, i) {
+                i = link.range.end;
+                continue;
+            }
         }
-
+        if c == '|' && !is_escaped_at(line, i) {
+            cells.push(&line[start..i]);
+            start = i + 1;
+        }
         i += c.len_utf8();
     }
-    cells.push(line[start..].to_string());
+    cells.push(&line[start..]);
 
     if starts_with_table_pipe(line) && cells.first().is_some_and(|cell| cell.trim().is_empty()) {
         cells.remove(0);
@@ -519,16 +548,8 @@ fn ends_with_table_pipe(line: &str) -> bool {
         .is_some_and(|(idx, c)| c == '|' && !is_escaped_at(line, idx))
 }
 
-fn count_char_run(s: &str, byte_idx: usize, needle: char) -> usize {
-    s[byte_idx..].chars().take_while(|c| *c == needle).count()
-}
-
-fn byte_len_char_run(s: &str, byte_idx: usize, run: usize) -> usize {
-    s[byte_idx..].chars().take(run).map(char::len_utf8).sum()
-}
-
-fn parse_table_delimiter(cells: &[String]) -> Option<Vec<Option<TableAlignment>>> {
-    if cells.len() < 2 {
+fn parse_table_delimiter(cells: &[&str]) -> Option<Vec<Option<TableAlignment>>> {
+    if cells.is_empty() {
         return None;
     }
 
@@ -562,10 +583,12 @@ fn parse_table_alignment(spec: &str) -> Option<Option<TableAlignment>> {
 fn find_vertical_separator_cols(rows: &[RawTableRow], width: usize) -> Vec<bool> {
     (0..width)
         .map(|col| {
-            !rows.is_empty()
+            // A lone column has nothing to separate.
+            width > 1
+                && !rows.is_empty()
                 && rows
                     .iter()
-                    .all(|row| is_unescaped_dash_cell(&row.cells[col]))
+                    .all(|row| is_unescaped_dash_cell(row.cells[col]))
         })
         .collect()
 }
@@ -584,7 +607,7 @@ fn table_merge_marker(raw: &str) -> Option<TableMergeMarker> {
 }
 
 fn resolve_table_rows(
-    lines: &[&str],
+    lines: &Lines,
     raw_rows: &[RawTableRow],
     header_rows: usize,
     alignments: &[Option<TableAlignment>],
@@ -602,7 +625,7 @@ fn resolve_table_rows(
                 continue;
             }
 
-            let raw = &raw_rows[row].cells[col];
+            let raw = raw_rows[row].cells[col];
             match table_merge_marker(raw) {
                 Some(TableMergeMarker::Horizontal) => {
                     if col == 0 {
@@ -654,7 +677,6 @@ fn resolve_table_rows(
                     occupancy[row][col] = Some(cell_id);
                 }
                 None => {
-                    let content = unescape_table_cell(raw);
                     let in_header_section = row < header_rows;
                     let vertical_header = first_vertical_separator.is_some_and(|sep| col < sep);
                     let header = in_header_section || vertical_header;
@@ -663,7 +685,7 @@ fn resolve_table_rows(
                         origin_row: row,
                         origin_col: col,
                         in_header_section,
-                        inlines: parse_inline(&content)?,
+                        inlines: parse_table_cell(lines, raw)?,
                         header,
                         align: alignments[col],
                         rowspan: 1,
@@ -694,7 +716,7 @@ fn resolve_table_rows(
 }
 
 fn validate_table_merges(
-    lines: &[&str],
+    lines: &Lines,
     raw_rows: &[RawTableRow],
     mutable_cells: &[MutableTableCell],
     occupancy: &[Vec<Option<usize>>],
@@ -717,34 +739,30 @@ fn validate_table_merges(
     Ok(())
 }
 
-fn table_error(
-    lines: &[&str],
-    raw_rows: &[RawTableRow],
-    row: usize,
-    message: &str,
-) -> CompileError {
+fn table_error(lines: &Lines, raw_rows: &[RawTableRow], row: usize, message: &str) -> CompileError {
     CompileError {
         message: message.into(),
-        offset: byte_offset_from_lines(lines, raw_rows[row].source_line, 0),
+        offset: source_offset(lines, lines[raw_rows[row].source_line]),
     }
 }
 
-fn unescape_table_cell(raw: &str) -> String {
-    let mut out = String::new();
-    let mut chars = raw.trim().chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.peek().copied() {
-                if matches!(next, '|' | '>' | '<' | '^') {
-                    out.push(next);
-                    chars.next();
-                    continue;
-                }
-            }
+/// Parse a cell's inline content. `\|` is a plain pipe anywhere in a cell, code
+/// and math included; the inline parser handles every other escape.
+fn parse_table_cell(lines: &Lines, raw: &str) -> Result<Vec<Inline>, CompileError> {
+    let raw = raw.trim();
+    let mut content = String::with_capacity(raw.len());
+    let mut removed_at = Vec::new();
+    for (index, c) in raw.char_indices() {
+        if c == '|' && is_escaped_at(raw, index) {
+            content.pop();
+            removed_at.push(content.len());
         }
-        out.push(c);
+        content.push(c);
     }
-    out
+    map_inlines(parse_inline(&content, lines.syntax), |at| {
+        let removed = removed_at.iter().filter(|&&index| index < at).count();
+        source_offset(lines, raw) + at + removed
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -834,6 +852,13 @@ impl CounterStyle {
     }
 }
 
+/// What follows `=` at the start of a line. `==` opens a mark, not a list.
+fn strip_continuation_marker(trimmed: &str) -> Option<&str> {
+    trimmed
+        .strip_prefix('=')
+        .filter(|rest| !rest.starts_with('='))
+}
+
 /// Detect if a trimmed line starts with any list marker.
 pub(crate) fn is_list_marker(trimmed: &str) -> bool {
     if trimmed.starts_with("- ") || trimmed.starts_with("-[") || trimmed.starts_with("=[") {
@@ -842,7 +867,7 @@ pub(crate) fn is_list_marker(trimmed: &str) -> bool {
     if classify_inferred_ordered_marker(trimmed).is_some() {
         return true;
     }
-    let Some(rest) = trimmed.strip_prefix('=') else {
+    let Some(rest) = strip_continuation_marker(trimmed) else {
         return false;
     };
     if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
@@ -868,7 +893,7 @@ fn classify_marker(trimmed: &str) -> Option<ParsedMarker<'_>> {
     }
 
     // Bare ordered continuation. At the start of an ordered list, this means numeric from 1.
-    if let Some(rest) = trimmed.strip_prefix('=') {
+    if let Some(rest) = strip_continuation_marker(trimmed) {
         if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
             return Some(ParsedMarker {
                 kind: ListKind::Ordered,
@@ -922,7 +947,8 @@ fn classify_marker(trimmed: &str) -> Option<ParsedMarker<'_>> {
 fn classify_inferred_ordered_marker(trimmed: &str) -> Option<ParsedMarker<'_>> {
     let marker_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let label_raw = &trimmed[..marker_end];
-    if !label_raw.ends_with('.') && !label_raw.ends_with(')') {
+    let counter = label_raw.strip_suffix(['.', ')'])?;
+    if !is_inferred_counter(counter) {
         return None;
     }
 
@@ -932,6 +958,18 @@ fn classify_inferred_ordered_marker(trimmed: &str) -> Option<ParsedMarker<'_>> {
         rest: trimmed[marker_end..].trim_start(),
         ordered: Some(OrderedMarkerSpec::Explicit { template, start }),
     })
+}
+
+/// Whether a visible counter reads as a list marker on its own. Words (`etc.`)
+/// and years (`1995.`) open ordinary sentences, so this takes only one letter,
+/// up to three digits, or a roman numeral in i, v and x. Explicit `=[...]`
+/// markers take any counter.
+fn is_inferred_counter(counter: &str) -> bool {
+    let all = |test: fn(char) -> bool| !counter.is_empty() && counter.chars().all(test);
+    (counter.len() == 1 && all(|c| c.is_ascii_alphabetic()))
+        || (counter.len() <= 3 && all(|c| c.is_ascii_digit()))
+        || (all(|c| matches!(c, 'i' | 'v' | 'x')) && parse_roman_counter(counter, false).is_some())
+        || (all(|c| matches!(c, 'I' | 'V' | 'X')) && parse_roman_counter(counter, true).is_some())
 }
 
 fn split_bracket_marker(rest: &str) -> Option<(&str, &str)> {
@@ -1236,7 +1274,7 @@ fn format_roman_counter(mut value: usize, uppercase: bool) -> String {
 }
 
 fn parse_list(
-    lines: &[&str],
+    lines: &Lines,
     start: usize,
     base_indent: usize,
     indent_unit: &mut Option<usize>,
@@ -1247,7 +1285,7 @@ fn parse_list(
     if i >= lines.len() {
         return Err(CompileError {
             message: "Empty list".into(),
-            offset: byte_offset_from_lines(lines, start, 0),
+            offset: source_offset(lines, lines[start]),
         });
     }
 
@@ -1256,7 +1294,7 @@ fn parse_list(
     let first_trimmed = first_line.trim_start();
     let first_marker = classify_marker(first_trimmed).ok_or(CompileError {
         message: "Invalid list marker".into(),
-        offset: byte_offset_from_lines(lines, start, 0),
+        offset: source_offset(lines, lines[start]),
     })?;
     let kind = first_marker.kind;
 
@@ -1279,7 +1317,7 @@ fn parse_list(
                 if kind != marker.kind {
                     return Err(CompileError {
                         message: "Mixed ordered/unordered markers in the same list".into(),
-                        offset: byte_offset_from_lines(lines, i, 0),
+                        offset: source_offset(lines, lines[i]),
                     });
                 }
 
@@ -1289,7 +1327,7 @@ fn parse_list(
                         .expect("ordered markers must carry an ordered marker spec");
                     Some(resolve_ordered_marker(spec, &mut ordered_state).map_err(
                         |mut error| {
-                            error.offset = byte_offset_from_lines(lines, i, 0);
+                            error.offset = source_offset(lines, lines[i]);
                             error
                         },
                     )?)
@@ -1306,7 +1344,7 @@ fn parse_list(
                 if is_list_marker(trimmed) {
                     return Err(CompileError {
                         message: "Invalid list marker".into(),
-                        offset: byte_offset_from_lines(lines, i, 0),
+                        offset: source_offset(lines, lines[i]),
                     });
                 }
                 break;
@@ -1323,7 +1361,7 @@ fn parse_list(
 }
 
 fn parse_list_item(
-    lines: &[&str],
+    lines: &Lines,
     start: usize,
     base_indent: usize,
     first_rest: &str,
@@ -1334,7 +1372,9 @@ fn parse_list_item(
 
     // First line's text becomes the leading paragraph for this item (if non-empty).
     if !first_rest.is_empty() {
-        let inlines = parse_inline(first_rest)?;
+        let inlines = map_inlines(parse_inline(first_rest, lines.syntax), |at| {
+            source_offset(lines, first_rest) + at
+        })?;
         blocks.push(Block::Paragraph { inlines });
     }
 
@@ -1342,7 +1382,8 @@ fn parse_list_item(
     while i < lines.len() {
         let line = lines[i];
         let indent = leading_spaces(line);
-        if indent <= base_indent {
+        // A line of only spaces is blank, however far it is indented.
+        if indent <= base_indent || line.trim().is_empty() {
             break;
         }
         let trimmed = line[indent..].trim_start();
@@ -1353,7 +1394,7 @@ fn parse_list_item(
             if delta % *unit != 0 {
                 return Err(CompileError {
                     message: "Inconsistent list indentation".into(),
-                    offset: byte_offset_from_lines(lines, i, 0),
+                    offset: source_offset(lines, lines[i]),
                 });
             }
         } else {
@@ -1361,7 +1402,7 @@ fn parse_list_item(
             if delta == 0 {
                 return Err(CompileError {
                     message: "Invalid list indentation".into(),
-                    offset: byte_offset_from_lines(lines, i, 0),
+                    offset: source_offset(lines, lines[i]),
                 });
             }
             *indent_unit = Some(delta);
@@ -1389,37 +1430,9 @@ fn parse_list_item(
             i = next;
             continue;
         }
-        // Display math inside lists:
-        // - Single-line $$...$$ (at this indent)
-        // - Multi-line $$ on its own line, or \[ ... \] form
-        if trimmed.starts_with("$$") {
-            if let Some(close_idx) = find_unescaped_sequence(trimmed, 2, "$$") {
-                let content = trimmed[2..close_idx].trim().to_string();
-                blocks.push(Block::DisplayMath { content });
-                let tail = trimmed[close_idx + 2..].trim();
-                if !tail.is_empty() {
-                    blocks.extend(parse_paragraph_text(tail)?);
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if trimmed.starts_with("\\[") {
-            if let Some(close_idx) = find_unescaped_sequence(trimmed, 2, "\\]") {
-                let content = trimmed[2..close_idx].trim().to_string();
-                blocks.push(Block::DisplayMath { content });
-                let tail = trimmed[close_idx + 2..].trim();
-                if !tail.is_empty() {
-                    blocks.extend(parse_paragraph_text(tail)?);
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if trimmed.starts_with("$$") || trimmed.starts_with("\\[") {
-            // parse_display_math handles both multi-line $$ and \[...\] forms.
-            let (block, next) = parse_display_math(lines, i)?;
-            blocks.push(block);
+        if starts_display_math(trimmed) {
+            let (math_blocks, next) = parse_display_math(lines, i)?;
+            blocks.extend(math_blocks);
             i = next;
             continue;
         }
@@ -1438,7 +1451,7 @@ fn parse_list_item(
     Ok((ListItem { marker, blocks }, i))
 }
 
-fn parse_paragraph(lines: &[&str], start: usize) -> Result<(Vec<Block>, usize), CompileError> {
+fn parse_paragraph(lines: &Lines, start: usize) -> Result<(Vec<Block>, usize), CompileError> {
     let mut parts = Vec::new();
     let mut i = start;
     while i < lines.len() {
@@ -1449,83 +1462,58 @@ fn parse_paragraph(lines: &[&str], start: usize) -> Result<(Vec<Block>, usize), 
         parts.push(line);
         i += 1;
     }
-    let text = parts.join("\n").trim().to_string();
-    Ok((parse_paragraph_text(&text)?, i))
+    Ok((parse_text(lines, &parts)?, i))
 }
 
-fn parse_paragraph_text(text: &str) -> Result<Vec<Block>, CompileError> {
+/// Parse `parts`, which are slices of `lines`, as the lines of one text. Display
+/// math splits it into paragraph/display/paragraph blocks.
+fn parse_text(lines: &Lines, parts: &[&str]) -> Result<Vec<Block>, CompileError> {
+    map_blocks(split_display_math(&parts.join("\n"), lines.syntax), |at| {
+        joined_source_offset(lines, parts, at)
+    })
+}
+
+fn split_display_math(text: &str, syntax: Syntax) -> Result<Vec<Block>, CompileError> {
     let mut blocks = Vec::new();
     let mut start = 0usize;
+    let mut at = 0usize;
 
-    while start < text.len() {
-        let Some((open, close, after_close)) = find_display_math_span(text, start)? else {
-            let tail = text[start..].trim();
-            if !tail.is_empty() {
-                blocks.push(Block::Paragraph {
-                    inlines: parse_inline(tail)?,
+    while let Some(c) = text[at..].chars().next() {
+        match match_region(text, at)? {
+            Some(region) if region.kind == SpanKind::MathDisplay => {
+                push_paragraph(&mut blocks, text, start..at, syntax)?;
+                blocks.push(Block::DisplayMath {
+                    content: text[region.content].trim().to_string(),
                 });
+                at = region.end;
+                start = at;
             }
-            return Ok(blocks);
-        };
-
-        let before = text[start..open].trim();
-        if !before.is_empty() {
-            blocks.push(Block::Paragraph {
-                inlines: parse_inline(before)?,
-            });
+            Some(region) => at = region.end,
+            None => at += c.len_utf8(),
         }
-        blocks.push(Block::DisplayMath {
-            content: text[open + 2..close].trim().to_string(),
-        });
-        start = after_close;
     }
-
+    push_paragraph(&mut blocks, text, start..text.len(), syntax)?;
     Ok(blocks)
 }
 
-fn find_display_math_span(
+/// Push a range of `text` as a paragraph unless it is blank.
+fn push_paragraph(
+    blocks: &mut Vec<Block>,
     text: &str,
-    start: usize,
-) -> Result<Option<(usize, usize, usize)>, CompileError> {
-    let mut i = start;
-    while i < text.len() {
-        if text[i..].starts_with('`') && !is_escaped_at(text, i) {
-            i = skip_backtick_span(text, i);
-            continue;
-        }
-        if text[i..].starts_with("$$") && !is_escaped_at(text, i) {
-            let close = find_unescaped_sequence(text, i + 2, "$$").ok_or_else(|| CompileError {
-                message: "Unclosed $$ math".into(),
-                offset: i,
-            })?;
-            return Ok(Some((i, close, close + 2)));
-        }
-        if text[i..].starts_with("\\[") && !is_escaped_at(text, i) {
-            let close =
-                find_unescaped_sequence(text, i + 2, "\\]").ok_or_else(|| CompileError {
-                    message: "Unclosed \\[ math".into(),
-                    offset: i,
-                })?;
-            return Ok(Some((i, close, close + 2)));
-        }
-        i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    range: Range<usize>,
+    syntax: Syntax,
+) -> Result<(), CompileError> {
+    let trimmed = text[range.clone()].trim();
+    if trimmed.is_empty() {
+        return Ok(());
     }
-    Ok(None)
+    let trimmed_start = range.end - text[range.clone()].trim_start().len();
+    let inlines = map_inlines(parse_inline(trimmed, syntax), |at| trimmed_start + at)?;
+    blocks.push(Block::Paragraph { inlines });
+    Ok(())
 }
 
-fn skip_backtick_span(text: &str, start: usize) -> usize {
-    let run = text[start..].chars().take_while(|c| *c == '`').count();
-    if run == 0 {
-        return start + 1;
-    }
-    let fence = "`".repeat(run);
-    let content_start = start + run;
-    find_unescaped_sequence(text, content_start, &fence)
-        .map(|close| close + run)
-        .unwrap_or(content_start)
-}
-
-fn is_block_start_at(lines: &[&str], idx: usize) -> bool {
+fn is_block_start_at(lines: &Lines, idx: usize) -> bool {
     is_block_start_line(lines[idx]) || find_table_delimiter(lines, idx).is_some()
 }
 
@@ -1537,8 +1525,7 @@ fn is_block_start_line(line: &str) -> bool {
     trimmed.starts_with("```")
         || trimmed == ":::html"
         || is_blockquote_marker(trimmed)
-        || trimmed.starts_with("$$")
-        || trimmed.starts_with("\\[")
+        || starts_display_math(trimmed)
         || parse_heading(trimmed).is_some()
         || is_list_marker(line.trim_start())
 }

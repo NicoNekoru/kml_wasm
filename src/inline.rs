@@ -1,413 +1,400 @@
 //! Inline parser: left-to-right over paragraph/heading text.
-//! Bold, italic, code, link, inline math, footnote, sup, sub. Suppression inside code/math.
+//! Bold, italic, mark, code, links, inline math, footnote, sup, sub. Suppression inside code/math.
+//! Error offsets are byte offsets into the parsed text; callers map them to the source.
 
-use crate::ast::Inline;
+use crate::ast::{visit_inline_links, Inline};
 use crate::escape::{find_unescaped_sequence, is_escaped_at};
-use crate::prelex::CompileError;
-use std::result::Result;
+use crate::options::Syntax;
+use crate::prelex::{match_region, CompileError, Region, SpanKind};
+use crate::wiki::{unescape, WikiLink};
 
-pub fn parse_inline(text: &str) -> Result<Vec<Inline>, CompileError> {
-    let mut result = Vec::new();
-    let mut i = 0;
-    let chars: Vec<char> = text.chars().collect();
-    let char_count = chars.len();
+pub fn parse_inline(text: &str, syntax: Syntax) -> Result<Vec<Inline>, CompileError> {
+    let mut out = InlineBuilder::default();
+    let mut at = 0;
 
-    while i < char_count {
-        let rest = &text[char_offset_to_byte(text, i)..];
+    // Escapes are consumed with the character they escape, so every delimiter
+    // seen at `at` is active.
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
 
         if rest.starts_with("<br>") {
-            result.push(Inline::LineBreak);
-            i += 4; // <br> is 4 chars
+            out.push(Inline::LineBreak);
+            at += "<br>".len();
             continue;
         }
-        if chars[i] == '`' && !is_escaped_at(text, char_offset_to_byte(text, i)) {
-            let close_char = find_closing_backticks(text, i).ok_or_else(|| CompileError {
-                message: "Unclosed inline code".into(),
-                offset: 0,
-            })?;
-            let content = text
-                [char_offset_to_byte(text, i + 1)..char_offset_to_byte(text, close_char)]
-                .replace('`', "");
-            result.push(Inline::Code { content });
-            i = close_char + 1;
+        // `\[` outside a paragraph is an escaped bracket: display math is
+        // split out of paragraph text before it gets here.
+        if !rest.starts_with("\\[") {
+            if let Some(region) = match_region(text, at)? {
+                out.push(region_inline(text, at, &region)?);
+                at = region.end;
+                continue;
+            }
+        }
+        if let Some(escaped) = rest.strip_prefix('\\').and_then(|s| s.chars().next()) {
+            let is_embed = syntax.wiki_links && rest.starts_with("\\![[");
+            if is_escapable_inline_char(escaped) || is_embed {
+                out.push_char(escaped);
+                at += 1 + escaped.len_utf8();
+                continue;
+            }
+        }
+        if c == '*' {
+            let run = rest.bytes().take_while(|b| *b == b'*').count();
+            out.push_emphasis_run(at, run)?;
+            at += run;
             continue;
         }
-        if chars[i] == '$'
-            && (i + 1 >= char_count || chars[i + 1] != '$')
-            && !is_escaped_at(text, char_offset_to_byte(text, i))
-        {
-            let close = find_dollar_close(text, i);
-            let close_char = close.ok_or_else(|| CompileError {
-                message: "Unclosed inline math".into(),
-                offset: 0,
-            })?;
-            let content = text
-                [char_offset_to_byte(text, i + 1)..char_offset_to_byte(text, close_char)]
-                .trim()
-                .to_string();
-            result.push(Inline::InlineMath { content });
-            i = close_char + 1;
+        if c == '=' {
+            // Only `==` marks text, so `===` and rules of `=` stay literal.
+            let run = rest.bytes().take_while(|b| *b == b'=').count();
+            if run != 2 || !out.push_mark(text, at) {
+                out.push_str(&rest[..run]);
+            }
+            at += run;
             continue;
         }
-        if rest.starts_with("\\(") && !is_escaped_at(text, char_offset_to_byte(text, i)) {
-            let open_byte = char_offset_to_byte(text, i);
-            let close_byte =
-                find_unescaped_sequence(text, open_byte + 2, "\\)").ok_or_else(|| {
-                    CompileError {
-                        message: "Unclosed \\( math".into(),
-                        offset: 0,
-                    }
-                })?;
-            let content = text[open_byte + 2..close_byte].trim().to_string();
-            let consumed_chars = text[open_byte..close_byte + 2].chars().count();
-            result.push(Inline::InlineMath { content });
-            i += consumed_chars;
-            continue;
+        if rest.starts_with("^[") {
+            if let Some((note, href, end)) = parse_footnote(text, at) {
+                let note = parse_nested(note, at + 2, syntax);
+                out.push(Inline::Footnote { note, href });
+                at = end;
+                continue;
+            }
         }
-        if chars[i] == '\\' && i + 1 < char_count && is_escapable_inline_char(chars[i + 1]) {
-            result.push(Inline::Text {
-                content: chars[i + 1].to_string(),
+        if syntax.wiki_links {
+            if let Some(link) = WikiLink::match_at(text, at) {
+                let range = link.range.clone();
+                at = range.end;
+                if WikiLink::is_embed_at(text, range.start) {
+                    out.push_str(&unescape(&text[range]));
+                } else {
+                    out.push(Inline::WikiLink { link });
+                }
+                continue;
+            }
+        }
+        if c == '[' {
+            if let Some((text, href, end)) = parse_link(text, at) {
+                out.push(Inline::Link { text, href });
+                at = end;
+                continue;
+            }
+        }
+        if rest.starts_with("^{") || rest.starts_with("_{") {
+            let close = balanced_close(text, at + 2, b'{', b'}')
+                .ok_or_else(|| CompileError::new(format!("Unclosed {}", &rest[..2]), at))?;
+            let content = text[at + 2..close].to_string();
+            out.push(if c == '^' {
+                Inline::Superscript { content }
+            } else {
+                Inline::Subscript { content }
             });
-            i += 2;
+            at = close + 1;
             continue;
         }
-        if rest.starts_with("**") && !is_escaped_at(text, char_offset_to_byte(text, i)) {
-            let inner_start_byte = char_offset_to_byte(text, i + 2);
-            let close_char = find_closing_double_star(text, i + 2);
-            let close_char = close_char.ok_or_else(|| CompileError {
-                message: "Unclosed **".into(),
-                offset: 0,
-            })?;
-            let inner =
-                parse_inline(&text[inner_start_byte..char_offset_to_byte(text, close_char)])?;
-            result.push(Inline::Bold { children: inner });
-            i = close_char + 2;
-            continue;
-        }
-        if chars[i] == '*'
-            && (i + 1 >= char_count || chars[i + 1] != '*')
-            && !is_escaped_at(text, char_offset_to_byte(text, i))
-        {
-            let close = find_closing_star(text, i + 1);
-            let close_char = close.ok_or_else(|| CompileError {
-                message: "Unclosed *".into(),
-                offset: 0,
-            })?;
-            let inner = parse_inline(
-                &text[char_offset_to_byte(text, i + 1)..char_offset_to_byte(text, close_char)],
-            )?;
-            result.push(Inline::Italic { children: inner });
-            i = close_char + 1;
-            continue;
-        }
-        if rest.starts_with("^[") && !is_escaped_at(text, char_offset_to_byte(text, i)) {
-            if let Some((note, href, consumed)) = parse_footnote_impl(text, i) {
-                result.push(Inline::Footnote { note, href });
-                i += consumed;
-                continue;
-            }
-        }
-        if chars[i] == '[' && !is_escaped_at(text, char_offset_to_byte(text, i)) {
-            if let Some((link_text, href, consumed)) = parse_link(text, i) {
-                result.push(Inline::Link {
-                    text: link_text,
-                    href,
-                });
-                i += consumed;
-                continue;
-            }
-        }
-        if rest.starts_with("^{") && !is_escaped_at(text, char_offset_to_byte(text, i)) {
-            let end = find_balanced_braces(text, i);
-            let end_char = end.ok_or_else(|| CompileError {
-                message: "Unclosed ^{".into(),
-                offset: 0,
-            })?;
-            let content = text
-                [char_offset_to_byte(text, i + 2)..char_offset_to_byte(text, end_char)]
-                .to_string();
-            result.push(Inline::Superscript { content });
-            i = end_char + 1;
-            continue;
-        }
-        if rest.starts_with("_{") && !is_escaped_at(text, char_offset_to_byte(text, i)) {
-            let end = find_balanced_braces(text, i);
-            let end_char = end.ok_or_else(|| CompileError {
-                message: "Unclosed _{".into(),
-                offset: 0,
-            })?;
-            let content = text
-                [char_offset_to_byte(text, i + 2)..char_offset_to_byte(text, end_char)]
-                .to_string();
-            result.push(Inline::Subscript { content });
-            i = end_char + 1;
-            continue;
-        }
-        let j = next_inline_delimiter(text, i);
-        let j = std::cmp::max(j, i + 1);
-        let text_content =
-            text[char_offset_to_byte(text, i)..char_offset_to_byte(text, j)].to_string();
-        result.push(Inline::Text {
-            content: text_content,
-        });
-        i = j;
+        out.push_char(c);
+        at += c.len_utf8();
     }
 
-    Ok(result)
+    out.finish()
 }
 
-fn char_offset_to_byte(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(i, _)| i)
-        .unwrap_or(s.len())
+/// Parse text that starts at byte `start` of its surroundings and falls back to
+/// literal text instead of failing.
+pub fn parse_nested(text: &str, start: usize, syntax: Syntax) -> Vec<Inline> {
+    let mut inlines = parse_inline(text, syntax).unwrap_or_else(|_| {
+        vec![Inline::Text {
+            content: text.to_string(),
+        }]
+    });
+    map_link_ranges(&mut inlines, |at| start + at);
+    inlines
+}
+
+/// Re-express the range of every internal link in an enclosing text.
+pub fn map_link_ranges(inlines: &mut [Inline], map: impl Fn(usize) -> usize) {
+    visit_inline_links(inlines, &mut |link| link.map_range(&map));
+}
+
+fn region_inline(text: &str, at: usize, region: &Region) -> Result<Inline, CompileError> {
+    let content = &text[region.content.clone()];
+    match region.kind {
+        SpanKind::MathDisplay => Err(CompileError::new(
+            "Display math cannot be used here; use inline math `$...$`",
+            at,
+        )),
+        SpanKind::MathInline => Ok(Inline::InlineMath {
+            content: content.trim().to_string(),
+        }),
+        _ => Ok(Inline::Code {
+            content: code_content(content, region.content.start - at),
+        }),
+    }
+}
+
+/// Code is verbatim, with two exceptions that let it hold backticks. Single
+/// backticks read `` \` `` as a backtick. Longer delimiters drop one padding
+/// space per side, which separates a leading or trailing backtick from them.
+fn code_content(raw: &str, delimiter_len: usize) -> String {
+    if delimiter_len == 1 {
+        return raw.replace("\\`", "`");
+    }
+    raw.strip_prefix(' ')
+        .and_then(|s| s.strip_suffix(' '))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(raw)
+        .to_string()
 }
 
 fn is_escapable_inline_char(c: char) -> bool {
     matches!(
         c,
-        '\\' | '$' | '*' | '`' | '[' | ']' | '^' | '_' | '{' | '}' | '(' | ')' | '<' | '>' | '|'
+        '\\' | '$'
+            | '*'
+            | '='
+            | '`'
+            | '['
+            | ']'
+            | '^'
+            | '_'
+            | '{'
+            | '}'
+            | '('
+            | ')'
+            | '<'
+            | '>'
+            | '|'
+            | '.'
     )
 }
 
-fn find_closing_backticks(text: &str, start_char: usize) -> Option<usize> {
-    let start_byte = char_offset_to_byte(text, start_char);
-    let after = &text[start_byte + 1..];
-    let mut char_idx = start_char + 1;
-    for (byte_offset, c) in after.char_indices() {
-        let byte_idx = start_byte + 1 + byte_offset;
-        if c == '`' && !is_escaped_at(text, byte_idx) {
-            return Some(char_idx);
-        }
-        char_idx += 1;
-    }
-    None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Emphasis {
+    Italic,
+    Bold,
+    Mark,
 }
 
-fn find_dollar_close(text: &str, start_char: usize) -> Option<usize> {
-    let start_byte = char_offset_to_byte(text, start_char);
-    let after = &text[start_byte + 1..];
-    let mut char_idx = start_char + 1;
-    for (byte_offset, c) in after.char_indices() {
-        let byte_idx = start_byte + 1 + byte_offset;
-        if c == '$' && !is_escaped_at(text, byte_idx) {
-            return Some(char_idx);
-        }
-        char_idx += 1;
-    }
-    None
-}
-
-fn find_closing_star(text: &str, start_char: usize) -> Option<usize> {
-    let total_chars = text.chars().count();
-    let mut char_idx = start_char;
-    while char_idx < total_chars {
-        let byte_idx = char_offset_to_byte(text, char_idx);
-        let rest = &text[byte_idx..];
-        if rest.starts_with("**") && !is_escaped_at(text, byte_idx) {
-            char_idx += 2;
-            continue;
-        }
-        if rest.starts_with('*') && !is_escaped_at(text, byte_idx) {
-            return Some(char_idx);
-        }
-        char_idx += 1;
-    }
-    None
-}
-
-fn find_closing_double_star(text: &str, start_char: usize) -> Option<usize> {
-    for char_idx in start_char..text.chars().count() {
-        let byte_idx = char_offset_to_byte(text, char_idx);
-        let rest = &text[byte_idx..];
-        if rest.starts_with("**") && !is_escaped_at(text, byte_idx) {
-            return Some(char_idx);
+impl Emphasis {
+    fn delimiter(self) -> &'static str {
+        match self {
+            Emphasis::Italic => "*",
+            Emphasis::Bold => "**",
+            Emphasis::Mark => "==",
         }
     }
-    None
 }
 
-fn find_balanced_braces(text: &str, start_char: usize) -> Option<usize> {
-    let start_byte = char_offset_to_byte(text, start_char + 2);
-    let mut depth = 1u32;
-    let mut i = start_byte;
-    let bytes = text.as_bytes();
-    while i < bytes.len() {
-        if i + 1 < bytes.len()
-            && bytes[i] == b'\\'
-            && (bytes[i + 1] == b'{' || bytes[i + 1] == b'}')
-        {
-            i += 2;
-            continue;
+#[derive(Debug)]
+struct OpenEmphasis {
+    kind: Emphasis,
+    start: usize,
+    /// Nodes that precede this emphasis at its own level.
+    outer: Vec<Inline>,
+}
+
+impl OpenEmphasis {
+    fn unclosed(&self) -> CompileError {
+        CompileError::new(format!("Unclosed {}", self.kind.delimiter()), self.start)
+    }
+}
+
+#[derive(Debug, Default)]
+struct InlineBuilder {
+    /// Nodes at the innermost open level.
+    nodes: Vec<Inline>,
+    /// Open emphasis, outermost first; at most one of each kind.
+    open: Vec<OpenEmphasis>,
+}
+
+impl InlineBuilder {
+    fn push(&mut self, node: Inline) {
+        self.nodes.push(node);
+    }
+
+    fn push_char(&mut self, c: char) {
+        if let Some(Inline::Text { content }) = self.nodes.last_mut() {
+            content.push(c);
+        } else {
+            self.push(Inline::Text { content: c.into() });
         }
-        if bytes[i] == b'{' {
-            depth += 1;
-        } else if bytes[i] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(start_char + 2 + text[start_byte..i].chars().count());
+    }
+
+    fn push_str(&mut self, text: &str) {
+        text.chars().for_each(|c| self.push_char(c));
+    }
+
+    /// Consume the `==` at byte `at`, or return `false` if it is literal. A
+    /// mark starts and ends at its text, so a spaced `a == b` is not one.
+    ///
+    /// `==` is also ordinary text, so unlike `*` it never fails: one that has no
+    /// partner at its own level is literal.
+    fn push_mark(&mut self, text: &str, at: usize) -> bool {
+        let is_text = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+        if !self.is_open(Emphasis::Mark) {
+            let opens = is_text(text[at + 2..].chars().next());
+            if opens {
+                self.open_emphasis(Emphasis::Mark, at);
             }
+            return opens;
         }
-        i += 1;
-    }
-    None
-}
-
-fn parse_link(text: &str, start_char: usize) -> Option<(String, String, usize)> {
-    let start_byte = char_offset_to_byte(text, start_char);
-    let rest = &text[start_byte..];
-    if !rest.starts_with('[') {
-        return None;
-    }
-    let close_bracket = find_unescaped_sequence(text, start_byte + 1, "]")? - start_byte;
-    let text_content = rest[1..close_bracket].to_string();
-    let after = &rest[close_bracket..];
-    if !after.starts_with("](") {
-        return None;
-    }
-    let paren_start = 2usize;
-    let mut paren_depth = 1u32;
-    let mut i = paren_start;
-    let bytes = after.as_bytes();
-    while i < bytes.len() {
-        let absolute_i = start_byte + close_bracket + i;
-        if bytes[i] == b'(' && !is_escaped_at(text, absolute_i) {
-            paren_depth += 1;
-        } else if bytes[i] == b')' && !is_escaped_at(text, absolute_i) {
-            paren_depth -= 1;
-            if paren_depth == 0 {
-                let href = after[paren_start..i].to_string();
-                let total_byte_len = close_bracket + i + 1;
-                let total_char_count = rest[..total_byte_len].chars().count();
-                return Some((text_content, href, total_char_count));
-            }
+        let closes =
+            self.innermost() == Some(Emphasis::Mark) && is_text(text[..at].chars().next_back());
+        if closes {
+            self.close_innermost();
         }
-        i += 1;
+        closes
     }
-    None
-}
 
-pub(crate) fn parse_footnote_impl(
-    text: &str,
-    start_char: usize,
-) -> Option<(String, String, usize)> {
-    let start_byte = char_offset_to_byte(text, start_char);
-    let rest = &text[start_byte..];
-    if !rest.starts_with("^[") {
-        return None;
-    }
-    // Find the ] that matches the [ after ^, so the note can contain "](url)" (e.g. links).
-    let mut depth = 1u32;
-    let mut close_bracket_byte = None;
-    let bytes = rest.as_bytes();
-    for pos in 2..bytes.len() {
-        let b = bytes[pos];
-        let absolute_pos = start_byte + pos;
-        if b == b'[' && !is_escaped_at(text, absolute_pos) {
-            depth += 1;
-        } else if b == b']' && !is_escaped_at(text, absolute_pos) {
-            depth -= 1;
-            if depth == 0 {
-                close_bracket_byte = Some(pos);
-                break;
+    /// Turn the innermost emphasis, a mark with no end, back into text.
+    fn unmark(&mut self) {
+        let Some(mark) = self.open.pop() else { return };
+        let children = std::mem::replace(&mut self.nodes, mark.outer);
+        self.push_str(mark.kind.delimiter());
+        for child in children {
+            match child {
+                Inline::Text { content } => self.push_str(&content),
+                child => self.push(child),
             }
         }
     }
-    let close_bracket = close_bracket_byte?;
-    let note = rest[2..close_bracket].to_string();
-    let after = &rest[close_bracket..];
-    let (href, total_byte_len) = if after.starts_with("](") {
-        let mut paren_depth = 1u32;
-        let mut close_paren_byte = None;
-        let after_url = &after[2..];
-        for (pos, b) in after_url.bytes().enumerate() {
-            let absolute_pos = start_byte + close_bracket + 2 + pos;
-            if b == b'(' && !is_escaped_at(text, absolute_pos) {
-                paren_depth += 1;
-            } else if b == b')' && !is_escaped_at(text, absolute_pos) {
-                paren_depth -= 1;
-                if paren_depth == 0 {
-                    close_paren_byte = Some(pos);
-                    break;
+
+    /// Consume a run of `*`. Closing the innermost open emphasis comes first,
+    /// then whatever is left opens new emphasis, bold before italic.
+    fn push_emphasis_run(&mut self, start: usize, len: usize) -> Result<(), CompileError> {
+        let end = start + len;
+        let mut at = start;
+        while at < end {
+            let left = end - at;
+            let innermost = self.open.iter().map(|open| open.kind);
+            let kind = match innermost.rev().find(|kind| *kind != Emphasis::Mark) {
+                // An even run is whole `**` delimiters, so it cannot end in `*`.
+                Some(Emphasis::Italic) if left % 2 == 1 => Emphasis::Italic,
+                _ if left >= 2 => Emphasis::Bold,
+                _ => Emphasis::Italic,
+            };
+            self.toggle_emphasis(kind, at)?;
+            at += kind.delimiter().len();
+        }
+        Ok(())
+    }
+
+    /// Open or close bold or italic.
+    fn toggle_emphasis(&mut self, kind: Emphasis, at: usize) -> Result<(), CompileError> {
+        if !self.is_open(kind) {
+            self.open_emphasis(kind, at);
+            return Ok(());
+        }
+        if self.innermost() == Some(Emphasis::Mark) {
+            self.unmark();
+        }
+        if let [.., below, top] = self.open.as_mut_slice() {
+            if top.kind != kind {
+                // `***` opens bold and italic together, so either may close
+                // first. Any other crossing leaves the inner one unclosed.
+                if below.kind != kind || top.start != below.start + kind.delimiter().len() {
+                    return Err(top.unclosed());
                 }
+                std::mem::swap(&mut below.kind, &mut top.kind);
+                top.start = below.start + below.kind.delimiter().len();
             }
         }
-        let close_paren = close_paren_byte?;
-        let href = after[2..2 + close_paren].to_string();
-        let len = close_bracket + 2 + close_paren + 1;
-        (href, len)
+        self.close_innermost();
+        Ok(())
+    }
+
+    fn is_open(&self, kind: Emphasis) -> bool {
+        self.open.iter().any(|open| open.kind == kind)
+    }
+
+    fn innermost(&self) -> Option<Emphasis> {
+        self.open.last().map(|open| open.kind)
+    }
+
+    fn open_emphasis(&mut self, kind: Emphasis, start: usize) {
+        self.open.push(OpenEmphasis {
+            kind,
+            start,
+            outer: std::mem::take(&mut self.nodes),
+        });
+    }
+
+    fn close_innermost(&mut self) {
+        let Some(open) = self.open.pop() else { return };
+        let children = std::mem::replace(&mut self.nodes, open.outer);
+        self.push(match open.kind {
+            Emphasis::Italic => Inline::Italic { children },
+            Emphasis::Bold => Inline::Bold { children },
+            Emphasis::Mark => Inline::Mark { children },
+        });
+    }
+
+    fn finish(mut self) -> Result<Vec<Inline>, CompileError> {
+        if let Some(open) = self.open.iter().find(|open| open.kind != Emphasis::Mark) {
+            return Err(open.unclosed());
+        }
+        while !self.open.is_empty() {
+            self.unmark();
+        }
+        Ok(self.nodes)
+    }
+}
+
+/// Byte index of the unescaped `close` that balances an `open` just before `from`.
+fn balanced_close(text: &str, from: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 1usize;
+    for (index, byte) in text.bytes().enumerate().skip(from) {
+        if (byte != open && byte != close) || is_escaped_at(text, index) {
+            continue;
+        }
+        if byte == open {
+            depth += 1;
+            continue;
+        }
+        depth -= 1;
+        if depth == 0 {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The `(url)` that opens at byte `at`, with the byte offset just after it.
+fn parse_url(text: &str, at: usize) -> Option<(String, usize)> {
+    if !text[at..].starts_with('(') {
+        return None;
+    }
+    let close = balanced_close(text, at + 1, b'(', b')')?;
+    Some((text[at + 1..close].to_string(), close + 1))
+}
+
+/// Parse `[text](url)` at byte `at`: its text, href and end offset.
+fn parse_link(text: &str, at: usize) -> Option<(String, String, usize)> {
+    let close = find_unescaped_sequence(text, at + 1, "]")?;
+    let (href, end) = parse_url(text, close + 1)?;
+    Some((text[at + 1..close].to_string(), href, end))
+}
+
+/// Parse `^[note](url)` or `^[note]` at byte `at`: its note, href and end offset.
+fn parse_footnote(text: &str, at: usize) -> Option<(&str, String, usize)> {
+    // Brackets balance so the note can itself contain links.
+    let close = balanced_close(text, at + 2, b'[', b']')?;
+    let note = &text[at + 2..close];
+    let (href, end) = if text[close + 1..].starts_with('(') {
+        parse_url(text, close + 1)?
     } else {
-        let href = extract_first_link_url(&note).unwrap_or_default();
-        (href, close_bracket + 1)
+        let href = first_link_url(note).unwrap_or_default();
+        (href, close + 1)
     };
-    let total_char_count = rest[..total_byte_len].chars().count();
-    Some((note, href, total_char_count))
+    Some((note, href, end))
 }
 
-fn extract_first_link_url(note: &str) -> Option<String> {
-    let start = note.find('[')?;
-    let rest = &note[start..];
-    let close = rest.find(']')?;
-    let after = &rest[close..];
-    if !after.starts_with("](") {
-        return None;
-    }
-    let mut depth = 1u32;
-    for (i, b) in after[2..].bytes().enumerate() {
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(after[2..2 + i].to_string());
-            }
-        }
-    }
-    None
-}
-
-fn next_inline_delimiter(text: &str, start_char: usize) -> usize {
-    let total_chars = text.chars().count();
-    for char_idx in start_char..total_chars {
-        let byte_start = char_offset_to_byte(text, char_idx);
-        let rest = &text[byte_start..];
-        if let Some(c) = rest.chars().next() {
-            if c == '\\' {
-                if let Some(next) = rest.chars().nth(1) {
-                    if is_escapable_inline_char(next) {
-                        return char_idx;
-                    }
-                }
-            }
-        }
-        if rest.starts_with("<br>")
-            || rest.starts_with("**")
-            || rest.starts_with("\\(")
-            || rest.starts_with("^{")
-            || rest.starts_with("_{")
-        {
-            if !is_escaped_at(text, byte_start) {
-                return char_idx;
-            }
-        }
-        if let Some(c) = rest.chars().next() {
-            if (c == '`' || c == '[') && !is_escaped_at(text, byte_start) {
-                return char_idx;
-            }
-            if c == '^' && rest.chars().nth(1) == Some('[') && !is_escaped_at(text, byte_start) {
-                return char_idx;
-            }
-            if c == '$' && rest.chars().nth(1) != Some('$') {
-                if !is_escaped_at(text, byte_start) {
-                    return char_idx;
-                }
-            }
-            if c == '*' && rest.chars().nth(1) != Some('*') && !is_escaped_at(text, byte_start) {
-                return char_idx;
-            }
-        }
-    }
-    total_chars
+fn first_link_url(note: &str) -> Option<String> {
+    let close = note
+        .find('[')
+        .and_then(|open| note[open..].find(']').map(|index| open + index))?;
+    parse_url(note, close + 1).map(|(href, _)| href)
 }
 
 #[cfg(test)]
@@ -417,9 +404,7 @@ mod tests {
     #[test]
     fn test_parse_footnote_nested_link() {
         let text = "A claim^[Source: [doc](https://example.com/doc)].";
-        let r = parse_footnote_impl(text, 7);
-        assert!(r.is_some(), "parse_footnote should succeed");
-        let (note, href, consumed) = r.unwrap();
+        let (note, href, end) = parse_footnote(text, 7).expect("parse_footnote should succeed");
         assert_eq!(
             note, "Source: [doc](https://example.com/doc)",
             "note should contain nested link"
@@ -428,6 +413,6 @@ mod tests {
             href, "https://example.com/doc",
             "href extracted from link in note"
         );
-        assert!(consumed > 0);
+        assert_eq!(&text[end..], ".");
     }
 }

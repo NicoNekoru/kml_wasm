@@ -7,12 +7,16 @@
 //! full block list so global output such as footnotes stays correct.
 
 use crate::ast::Block;
-use crate::block::{is_list_marker, parse_blocks};
+use crate::block::{
+    display_math_last_line, is_blockquote_marker, is_list_marker, leading_spaces,
+    parse_body_blocks, starts_display_math,
+};
 use crate::emit::Emitter;
 use crate::macros::expand_macros;
+use crate::options::CompileOptions;
 use crate::prelex::{pre_lex, CompileError};
+use crate::wiki::LinkResolver;
 use std::collections::HashMap;
-use wasm_bindgen::prelude::*;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LiveRenderStats {
@@ -44,10 +48,12 @@ impl LiveRenderStats {
 
 #[derive(Debug, Default)]
 pub struct LiveCompilerInner {
+    /// Parsed chunks. Link ranges in them refer to the chunk; nothing here
+    /// reads them.
     cache: HashMap<String, Vec<Block>>,
     stats: LiveRenderStats,
     render_count: u64,
-    safe: bool,
+    options: CompileOptions,
 }
 
 impl LiveCompilerInner {
@@ -58,13 +64,31 @@ impl LiveCompilerInner {
     /// Stateful renderer that uses the safe emitter (no raw HTML, allowlisted
     /// link schemes, validated code-fence languages).
     pub fn new_safe() -> Self {
-        Self {
+        Self::with_options(CompileOptions {
             safe: true,
+            ..CompileOptions::default()
+        })
+    }
+
+    pub fn with_options(options: CompileOptions) -> Self {
+        Self {
+            options,
             ..Self::default()
         }
     }
 
     pub fn render(&mut self, source: &str) -> Result<String, CompileError> {
+        self.render_with(source, None)
+    }
+
+    /// Render with a resolver for internal links. Links are resolved on every
+    /// render, so the resolver may change its answers.
+    pub fn render_with(
+        &mut self,
+        source: &str,
+        resolver: Option<&LinkResolver>,
+    ) -> Result<String, CompileError> {
+        let syntax = self.options.syntax();
         let spans = pre_lex(source)?;
         let (expanded, _adjusted_spans) = expand_macros(source, &spans);
         let (frontmatter, body) = split_frontmatter(&expanded)?;
@@ -80,24 +104,22 @@ impl LiveCompilerInner {
             let chunk_blocks = if let Some(cached_blocks) = cached {
                 reused_chunks += 1;
                 cached_blocks.clone()
-            } else {
-                let (_chunk_frontmatter, parsed) = parse_blocks(chunk).map_err(|error| {
-                    // Chunk offsets are local and macro expansion changes byte
-                    // positions. Reuse the full compiler's source-mapped error.
-                    crate::compile_inner(source).err().unwrap_or(error)
-                })?;
+            } else if let Ok(parsed) = parse_body_blocks(chunk, syntax) {
                 parsed_chunks += 1;
                 parsed
+            } else {
+                // Either the document is invalid, or a construct spans chunks.
+                // The full parser decides, and its errors are source-mapped.
+                blocks = crate::parse_document(source, syntax)?.1;
+                parsed_chunks = chunks.len();
+                reused_chunks = 0;
+                break;
             };
             blocks.extend(chunk_blocks.iter().cloned());
             next_cache.insert(chunk.clone(), chunk_blocks);
         }
 
-        let mut emitter = if self.safe {
-            Emitter::new_safe()
-        } else {
-            Emitter::new()
-        };
+        let mut emitter = Emitter::new(self.options, resolver);
         let html = emitter.emit_html(&blocks, frontmatter.as_deref());
 
         self.cache = next_cache;
@@ -128,49 +150,6 @@ impl LiveCompilerInner {
         self.cache.clear();
         self.stats = LiveRenderStats::default();
         self.render_count = 0;
-    }
-}
-
-#[wasm_bindgen]
-pub struct LiveCompiler {
-    inner: LiveCompilerInner,
-}
-
-#[wasm_bindgen]
-impl LiveCompiler {
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> Self {
-        Self {
-            inner: LiveCompilerInner::new(),
-        }
-    }
-
-    /// JS-visible factory: `LiveCompiler.new_safe()` constructs a renderer that
-    /// strips raw HTML and sanitises link URLs / code-fence languages.
-    pub fn new_safe() -> Self {
-        Self {
-            inner: LiveCompilerInner::new_safe(),
-        }
-    }
-
-    pub fn render(&mut self, source: &str) -> Result<String, JsValue> {
-        self.inner
-            .render(source)
-            .map_err(|error| JsValue::from_str(&crate::format_compile_error(source, &error, None)))
-    }
-
-    pub fn stats_json(&self) -> String {
-        self.inner.stats_json()
-    }
-
-    pub fn clear_cache(&mut self) {
-        self.inner.clear_cache();
-    }
-}
-
-impl Default for LiveCompiler {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -222,8 +201,8 @@ fn split_live_chunks(source: &str) -> Vec<String> {
             i = consume_code_fence(&lines, i, indent);
         } else if trimmed == ":::html" {
             i = consume_html_fence(&lines, i);
-        } else if starts_multiline_display_math(trimmed) {
-            i = consume_display_math(&lines, i, trimmed.starts_with("\\["));
+        } else if starts_display_math(trimmed) {
+            i = display_math_last_line(&lines, i).map_or(lines.len(), |last| last + 1);
         } else if is_blockquote_marker(trimmed) {
             i = consume_blockquote(&lines, i);
         } else if is_heading(trimmed) {
@@ -256,25 +235,6 @@ fn consume_html_fence(lines: &[&str], start: usize) -> usize {
     let mut i = start + 1;
     while i < lines.len() {
         if lines[i].trim() == ":::" {
-            return i + 1;
-        }
-        i += 1;
-    }
-    lines.len()
-}
-
-fn starts_multiline_display_math(trimmed: &str) -> bool {
-    if let Some(after_open) = trimmed.strip_prefix("\\[") {
-        return !after_open.contains("\\]");
-    }
-    trimmed.starts_with("$$") && trimmed[2..].find("$$").is_none()
-}
-
-fn consume_display_math(lines: &[&str], start: usize, is_bracket: bool) -> usize {
-    let mut i = start + 1;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if (is_bracket && trimmed == "\\]") || (!is_bracket && trimmed == "$$") {
             return i + 1;
         }
         i += 1;
@@ -322,21 +282,6 @@ fn consume_paragraph(lines: &[&str], start: usize) -> usize {
 
 fn is_heading(trimmed: &str) -> bool {
     trimmed.starts_with('#')
-}
-
-fn is_blockquote_marker(trimmed: &str) -> bool {
-    let Some(after_marker) = trimmed.strip_prefix('>') else {
-        return false;
-    };
-    after_marker.is_empty()
-        || after_marker
-            .chars()
-            .next()
-            .is_some_and(|c| c == ' ' || c == '\t')
-}
-
-fn leading_spaces(line: &str) -> usize {
-    line.len() - line.trim_start().len()
 }
 
 #[cfg(test)]
@@ -424,5 +369,20 @@ $$
         assert_eq!(actual, expected);
         assert!(actual.contains("<span class=\"kml-list-marker\">3.</span>"));
         assert!(actual.contains("Trailing paragraph."));
+    }
+
+    #[test]
+    fn live_render_matches_full_compile_when_constructs_span_chunks() {
+        for source in [
+            "one\n\n---\n\ntwo",
+            "text\n```\na\n\nb\n```\nafter",
+            "$$x +\ny$$\n\n$$\nz\n$$\n\nafter",
+            "| H |\n| --- |\n| $|x|$ |\n\n$f$ $g$\n$$h$$",
+        ] {
+            let expected = compile_inner(source).expect("full compile");
+            let mut compiler = LiveCompilerInner::new();
+            assert_eq!(compiler.render(source).expect("live render"), expected);
+            assert_eq!(compiler.render(source).expect("cached render"), expected);
+        }
     }
 }

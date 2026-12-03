@@ -9,13 +9,16 @@
 **bold *italic inside bold***   <- italic closes inside bold
 *italic $math * still math$*    <- unmatched * inside math
 `inline $math$ code`            <- math inside inline code
+``code with ` backtick``        <- closes at a run of the same length
 ```
 
 * Checks:
 
   * Suppression of inline parsing inside math/code.
-  * Compile errors on unmatched delimiters.
+  * Compile errors on unmatched delimiters, reported at the delimiter.
   * Longest delimiter wins (bold vs italic).
+  * Combined runs: `***both***`, `**bold *italic***`, `*italic **bold***`.
+  * Adjacent formulas: `$f$ $g$`, and `$f$` directly before a `$$` block.
 
 ---
 
@@ -190,6 +193,8 @@ See #[1] and #[2]
   * Dash-only separator columns create vertical row headers and are omitted.
   * `>`, `<`, and `^` markers produce rectangular `colspan`/`rowspan` output.
   * Escaped markers render literally.
+  * Pipes inside code and math stay in their cell: `| $|x|$ | `a|b` |`.
+  * One-column tables need both outer pipes on every row.
 
 ---
 
@@ -231,3 +236,41 @@ Literal line-break macro: \\n.
   * Quoted content is parsed as a new block list, so headings, lists, math, tables, and code fences work inside it.
   * Repeated quote markers create nested blockquotes.
   * Quoted code fences strip the quote prefixes first, then strip common raw code indentation.
+
+---
+
+### **14. Highlights**
+
+```markdown
+==highlight== with ==**bold**, `code` and $x$ inside==
+a == b and x==y          <- literal
+====  ===                <- literal
+**==a** b==              <- crossing: literal
+\==not a highlight\==
+```
+
+* Checks:
+
+  * `<mark>` nests with bold and italic in both directions.
+  * Unpaired, spaced, and crossing `==` are emitted as written and never fail.
+  * Bold and italic errors are the same as without the `==`.
+
+---
+
+### **15. Internal links**
+
+```markdown
+[[Page]] [[Page|label]] [[Page#Part]] [[#Part]]
+| [[Page|a pipe]] | second cell |
+![[embed.png]] [[literal\]]
+```
+
+* Checks:
+
+  * With the option off, the output is exactly the source text.
+  * With the option on, documents without `[[` compile to the same HTML as before.
+  * Resolved, unresolved, and default URLs; fragments; safe mode.
+  * Pipes in links do not split table cells.
+  * Code and math hide links; embeds and malformed links are text.
+  * `find_wiki_links` ranges point at the source through macros, quotes, lists, tables, and CRLF.
+  * The live renderer matches a full compile.

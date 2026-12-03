@@ -51,17 +51,21 @@ The next paragraph starts after this sentence.
 
 # Inline formatting: bold and italic
 
-Use **one asterisk** for *italic* and **two asterisks** for **bold**. Delimiters are matched left-to-right; **longest delimiter wins** when both could apply. Bold and italic can nest: **bold with *italic* inside** and *italic with **bold** inside*. Unbalanced delimiters are a **compile-time error** (no recovery).
+Use **one asterisk** for *italic* and **two asterisks** for **bold**. Delimiters are matched left-to-right; **longest delimiter wins** when both could apply. Bold and italic can nest: **bold with *italic* inside**, *italic with **bold** inside*, and ***both at once***. Unbalanced delimiters are a **compile-time error** (no recovery).
 
 Example: *italic*, **bold**, and **bold with *italic* inside**.
+
+# Highlights
+
+Use **two equals signs** to ==highlight text==. A highlight can hold other markup: ==some **bold**, `code` and $x^2$==. A `==` without a partner is ordinary text, so a == b and x==y stay as written. To write a pair literally, escape it: \==not highlighted\==.
 
 ---
 
 # Inline code and code blocks
 
-**Inline code** uses backticks. One backtick: `single`, or multiple to allow backticks inside: `` `code` with `` backticks ``. Nothing inside is parsed as markup (math, bold, etc. are suppressed).
+**Inline code** uses backticks. One backtick: `single`, or multiple to allow backticks inside: `` `code` with backticks ``. Nothing inside is parsed as markup (math, bold, etc. are suppressed).
 
-Use a **fenced code block** for multi-line code. Opening fence: ``` optionally followed by a language tag. Closing fence: ``` at the **same indentation** as the opening fence. Internal lines can be indented; the compiler **trims** the same amount of leading indentation as the opening fence so you can indent code for readability.
+Use a **fenced code block** for multi-line code. Opening fence: `` ``` `` optionally followed by a language tag. Closing fence: `` ``` `` at the **same indentation** as the opening fence. Internal lines can be indented; the compiler **trims** the same amount of leading indentation as the opening fence so you can indent code for readability.
 
 ```rust
 fn main() {
@@ -85,6 +89,8 @@ Plain brackets are text unless followed by URL parentheses: [not a link]. To wri
 
 **Footnotes / citations:** `^[note text](url)`. They are **auto-numbered** in document order. Each note renders as a sidenote beside its line (or under it on narrow screens). Example: a claim^[Source: [doc](https://example.com/doc)] and another^[Second note](https://example.com/two).
 
+**Internal links:** a host can turn on `[[page]]` links between documents. They are **off by default**, so this is ordinary text: [[page]]. See "Internal links" in `spec/language.md`.
+
 ---
 
 # Superscript and subscript
@@ -102,7 +108,7 @@ Math is **not** parsed as Kernel ML; only TeX-style math is interpreted inside. 
 - **Dollar:** `$...$` for inline math. Example: We have $x^2 + y^2 = z^2$ here.
 - **Parens:** `\(...\)` for inline math. Example: Or \( \int_0^1 f(x)\,dx \) like this.
 
-A literal dollar sign uses an escape: US\$50 renders as text, not math.
+A literal dollar sign uses an escape: US\$50 renders as text, not math. Formulas can sit side by side: $f$ $g$.
 
 Document macros (e.g. `\n`) **do not** expand inside math; the pre-lexer finds math/code regions before macro expansion.
 
@@ -129,7 +135,7 @@ Bracket display math can also split paragraph text: before \[a^2 + b^2 = c^2\] a
 
 # Lists
 
-**Unordered lists:** line starts with `- ` (dash and space). **Ordered lists:** visible markers such as `1.`, `a)`, or `iv.` infer their continuation template, while `=` continues the current ordered marker. Use `=[1]`, `=[a]`, `=[A]`, `=[i]`, or `=[I]` to set numeric, alphabetic, or roman markers explicitly; add `:value` to start elsewhere, as in `=[a:i]`. Verbose markers use one counter slot, such as `=[Problem {a}:i]`. The **first nested item** sets the **file-wide indent unit** (e.g. 4 spaces); later inconsistent indentation is a compile-time error. At each depth, that many indent units define the "line start," so you can nest code blocks, display math, and sub-lists.
+**Unordered lists:** line starts with `- ` (dash and space). **Ordered lists:** visible markers such as `1.`, `a)`, or `iv.` infer their continuation template, while `=` continues the current ordered marker. Only one letter, up to three digits, or a roman numeral in i, v and x is read this way, so words and years can start a line; escape the dot for an initial, as in `A\. Turing`. Use `=[1]`, `=[a]`, `=[A]`, `=[i]`, or `=[I]` to set numeric, alphabetic, or roman markers explicitly; add `:value` to start elsewhere, as in `=[a:i]`. Verbose markers use one counter slot, such as `=[Problem {a}:i]`. The **first nested item** sets the **file-wide indent unit** (e.g. 4 spaces); later inconsistent indentation is a compile-time error. At each depth, that many indent units define the "line start," so you can nest code blocks, display math, and sub-lists.
 
 - first unordered item
 - second item

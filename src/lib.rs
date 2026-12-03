@@ -6,17 +6,28 @@ mod block;
 mod emit;
 mod escape;
 mod inline;
+mod json;
 mod live;
 mod macros;
+mod options;
 mod prelex;
+mod wasm;
+mod wiki;
+#[cfg(test)]
+mod wiki_tests;
 
+use ast::Block;
 use block::parse_blocks;
 use emit::Emitter;
-pub use live::{LiveCompiler, LiveCompilerInner, LiveRenderStats};
+pub use json::{json_optional_string, json_string};
+pub use live::{LiveCompilerInner, LiveRenderStats};
 use macros::{expand_macros, original_source_offset};
+pub use options::CompileOptions;
+use options::Syntax;
 use prelex::pre_lex;
 pub use prelex::CompileError;
-use wasm_bindgen::prelude::*;
+pub use wasm::{compile, compile_safe, LiveCompiler};
+pub use wiki::{LinkResolver, ResolvedLink, WikiLink};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceDiagnostic {
@@ -54,11 +65,22 @@ impl SourceDiagnostic {
             Some("Close inline math with `\\)` on the same line.".to_string())
         } else if error.message.contains("display math delimiter") {
             Some("Add the matching display-math delimiter after the equation.".to_string())
-        } else if error.message.contains("code fence delimiter") {
+        } else if error.message.contains("code fence delimiter")
+            || error.message == "Unclosed code block"
+        {
             Some("Add a closing triple-backtick fence at the same indentation.".to_string())
         } else if error.message.contains("inline code delimiter") {
             Some(
                 "Add a matching backtick delimiter before the end of the inline code span."
+                    .to_string(),
+            )
+        } else if let Some(delimiter) = error.message.strip_prefix("Unclosed *") {
+            Some(format!(
+                "Add the matching `*{delimiter}`, or write `\\*` for a literal asterisk."
+            ))
+        } else if error.message.starts_with("Table row has") {
+            Some(
+                "A `|` separates cells unless it is inside code or math. Write `\\|` for a literal pipe and `\\$` for a literal dollar sign."
                     .to_string(),
             )
         } else {
@@ -103,7 +125,11 @@ pub fn diagnose_compile_error(source: &str, error: &CompileError) -> SourceDiagn
 }
 
 pub fn lint_source(source: &str) -> Vec<SourceDiagnostic> {
-    match compile_inner(source) {
+    lint_with(source, CompileOptions::default())
+}
+
+pub fn lint_with(source: &str, options: CompileOptions) -> Vec<SourceDiagnostic> {
+    match parse_document(source, options.syntax()) {
         Ok(_) => Vec::new(),
         Err(error) => vec![diagnose_compile_error(source, &error)],
     }
@@ -113,45 +139,56 @@ pub fn format_compile_error(source: &str, error: &CompileError, path: Option<&st
     diagnose_compile_error(source, error).render(path)
 }
 
-fn to_js_error(source: &str, error: CompileError) -> JsValue {
-    JsValue::from_str(&format_compile_error(source, &error, None))
-}
-
 /// Compile KML source to HTML (body snippet). Used by tests, the compile_kml binary, and callers that need Result rather than JsValue.
 pub fn compile_inner(source: &str) -> Result<String, CompileError> {
-    compile_with(source, false)
+    compile_with(source, CompileOptions::default(), None)
 }
 
 /// Like [`compile_inner`] but strips raw `:::html` blocks, allowlists link URL
 /// schemes, and validates code-fence language identifiers. Use when rendering
 /// KML from untrusted sources.
 pub fn compile_inner_safe(source: &str) -> Result<String, CompileError> {
-    compile_with(source, true)
+    let options = CompileOptions {
+        safe: true,
+        ..CompileOptions::default()
+    };
+    compile_with(source, options, None)
 }
 
-fn compile_with(source: &str, safe: bool) -> Result<String, CompileError> {
-    let spans = pre_lex(source)?;
-    let (expanded, _adjusted_spans) = expand_macros(source, &spans);
-    let (frontmatter, blocks) = parse_blocks(&expanded).map_err(|mut error| {
-        error.offset = original_source_offset(source, &spans, error.offset);
-        error
-    })?;
-    let mut emitter = if safe {
-        Emitter::new_safe()
-    } else {
-        Emitter::new()
-    };
+/// Compile with `options`. `resolver` says where internal links go; without
+/// one, they go to their target as a relative URL.
+pub fn compile_with(
+    source: &str,
+    options: CompileOptions,
+    resolver: Option<&LinkResolver>,
+) -> Result<String, CompileError> {
+    let (frontmatter, blocks) = parse_document(source, options.syntax())?;
+    let mut emitter = Emitter::new(options, resolver);
     Ok(emitter.emit_html(&blocks, frontmatter.as_deref()))
 }
 
-#[wasm_bindgen]
-pub fn compile(source: &str) -> Result<String, JsValue> {
-    compile_inner(source).map_err(|error| to_js_error(source, error))
+/// Every internal link in the source, in order, with its source range.
+pub fn find_wiki_links(source: &str) -> Result<Vec<WikiLink>, CompileError> {
+    let (_frontmatter, mut blocks) = parse_document(source, Syntax { wiki_links: true })?;
+    let mut links = Vec::new();
+    ast::visit_links(&mut blocks, &mut |link| links.push(link.clone()));
+    Ok(links)
 }
 
-#[wasm_bindgen]
-pub fn compile_safe(source: &str) -> Result<String, JsValue> {
-    compile_inner_safe(source).map_err(|error| to_js_error(source, error))
+/// Parse a whole document. Error offsets and link ranges refer to `source`.
+fn parse_document(
+    source: &str,
+    syntax: Syntax,
+) -> Result<(Option<String>, Vec<Block>), CompileError> {
+    let spans = pre_lex(source)?;
+    let (expanded, _adjusted_spans) = expand_macros(source, &spans);
+    let to_source = |at| original_source_offset(source, &spans, at);
+    let (frontmatter, mut blocks) =
+        parse_blocks(&expanded, syntax).map_err(|error| error.map_offset(to_source))?;
+    if expanded != source {
+        ast::visit_links(&mut blocks, &mut |link| link.map_range(to_source));
+    }
+    Ok((frontmatter, blocks))
 }
 
 #[cfg(test)]
@@ -166,7 +203,7 @@ mod tests {
 And continues on the same paragraph.
 
 This is a new paragraph."#;
-        let out = compile(source).expect("compile");
+        let out = compile_inner(source).expect("compile");
         assert!(
             out.contains("<br>"),
             "\\n should expand to <br>; got: {}",
@@ -189,7 +226,7 @@ This is a new paragraph."#;
     #[test]
     fn test_heading_and_bold() {
         let source = "# Hello\n\n**bold** and *italic*.";
-        let out = compile(source).expect("compile");
+        let out = compile_inner(source).expect("compile");
         assert!(out.contains("<h1"), "should have h1; got: {}", out);
         assert!(
             out.contains("Hello"),
@@ -372,7 +409,7 @@ c) third alpha
 
     #[test]
     fn test_maximum_ordered_counter_and_exhausted_continuation() {
-        let source = format!("{}. final representable item", usize::MAX);
+        let source = format!("=[{}] final representable item", usize::MAX);
         let html = compile_inner(&source).expect("maximum marker must not overflow");
         assert!(html.contains(&format!("{}.", usize::MAX)));
         let source = format!("{source}\n= would overflow");
@@ -562,7 +599,7 @@ c) third alpha
     #[test]
     fn test_inline_math() {
         let source = "We have $x^2$ here.";
-        let out = compile(source).expect("compile");
+        let out = compile_inner(source).expect("compile");
         assert!(
             out.contains("math-inline"),
             "should have inline math class; got: {}",
@@ -761,7 +798,7 @@ c) third alpha
     #[test]
     fn test_code_block() {
         let source = "```\nfn main() {}\n```";
-        let out = compile(source).expect("compile");
+        let out = compile_inner(source).expect("compile");
         assert!(out.contains("<pre>"), "should have pre; got: {}", out);
         assert!(
             out.contains("fn main()"),
@@ -835,31 +872,27 @@ title: x
         );
     }
 
-    /// Pre-lex: inline `` `code` with `` backticks `` (double-backtick spans).
+    /// Pre-lex: inline `` `code` with backticks `` (double-backtick spans).
     #[test]
     fn test_prelex_double_backtick_inline() {
-        let source = r#"One backtick: `single`, or `` `code` with `` backticks ``."#;
+        let source = r#"One backtick: `single`, or `` `code` with backticks ``."#;
         let spans = pre_lex(source).expect("pre_lex should not fail");
         let code_inline_count = spans
             .iter()
             .filter(|s| matches!(s.kind, crate::prelex::SpanKind::CodeInline))
             .count();
-        assert!(
-            code_inline_count >= 2,
-            "expected at least 2 CodeInline spans; got {:?}",
-            spans
-        );
+        assert_eq!(code_inline_count, 2, "got {spans:?}");
     }
 
     /// Compile the Kernel ML showcase (`spec/showcase.kml`).
-    /// Uses first 127 lines to avoid known perf issue with full list+code block section.
     #[test]
     fn test_showcase_compile() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/showcase.kml");
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("showcase.kml not found at {}: {}", path.display(), e));
-        let source: String = source.lines().take(127).collect::<Vec<_>>().join("\n");
         let html = compile_inner(&source).expect("showcase.kml must compile");
+        let live = live::LiveCompilerInner::new().render(&source);
+        assert_eq!(live.expect("showcase.kml must render live"), html);
         assert!(html.contains("</p>"), "expected paragraphs");
         assert!(html.contains("<h1"), "expected headings");
         assert!(html.contains("<strong>"), "expected bold");
@@ -903,13 +936,6 @@ title: x
             html.contains("<span class=\"sn-num\">2</span> Plain</span>"),
             "notes should number in document order; got: {html}"
         );
-    }
-
-    #[test]
-    fn test_prelex_debug() {
-        let source = r#"One backtick: `single`, or `` `code` with `` backticks ``."#;
-        let r = pre_lex(source);
-        assert!(r.is_ok(), "pre_lex should succeed: {:?}", r);
     }
 
     #[test]
@@ -1047,11 +1073,286 @@ title: x
         );
     }
 
+    fn html(source: &str) -> String {
+        compile_inner(source).unwrap_or_else(|error| {
+            panic!("{}", format_compile_error(source, &error, None));
+        })
+    }
+
+    /// The text from the reported error position to the end of its line.
+    fn error_at(source: &str) -> (String, usize, String) {
+        let error = compile_inner(source).expect_err("source must not compile");
+        let diagnostic = diagnose_compile_error(source, &error);
+        let rest = source[diagnostic.offset..].lines().next().unwrap_or("");
+        (diagnostic.message, diagnostic.line, rest.to_string())
+    }
+
+    #[test]
+    fn test_adjacent_math_regions() {
+        let math = |tex: &str| format!("<span class=\"math math-inline\">\\({tex}\\)</span>");
+        let display = |tex: &str| format!("<div class=\"math math-display\">\\[{tex}\\]</div>");
+        let (f, g) = (math("f"), math("g"));
+
+        assert_eq!(html("$f$ $g$"), format!("<p>{f} {g}</p>"));
+        assert_eq!(html("$f$\n$g$"), format!("<p>{f}\n{g}</p>"));
+        assert_eq!(html("$f$$g$"), format!("<p>{f}{g}</p>"));
+        for source in ["$f$\n$$g$$", "$f$\n\n$$\ng\n$$", "$f$$$g$$"] {
+            assert_eq!(html(source), format!("<p>{f}</p>\n{}", display("g")));
+        }
+    }
+
+    #[test]
+    fn test_display_math_delimiters_share_lines_with_content() {
+        for source in ["$$x +\ny\n$$", "$$\nx +\ny$$", "\\[x +\ny\\]"] {
+            assert_eq!(
+                html(source),
+                "<div class=\"math math-display\">\\[x +\ny\\]</div>"
+            );
+        }
+        let (message, _, rest) = error_at("- a $$x$$ b");
+        assert!(message.starts_with("Display math cannot be used here"));
+        assert_eq!(rest, "$$x$$ b");
+    }
+
+    #[test]
+    fn test_inline_errors_report_their_source_position() {
+        for (source, line, rest) in [
+            ("fine\n\nsome **bold", 3, "**bold"),
+            ("fine\n\nsome *it", 3, "*it"),
+            ("one\n  two *x", 2, "*x"),
+            ("crlf\r\n\r\nsome *x", 3, "*x"),
+            ("é\\n 🙂 *x", 1, "*x"),
+            ("- item\n- two *x", 2, "*x"),
+            ("- item\n    body *x", 2, "*x"),
+            ("> a\n> > b\n> > c *x", 3, "*x"),
+            ("$$y$$ tail *x", 1, "*x"),
+            ("a\n\nb $$y$$ c *x", 3, "*x"),
+            ("| A | B |\n| - | - |\n| \\| \\| | é *x |", 3, "*x |"),
+            ("| A | B |\n| - | - |\n| a | *x \\| |", 3, "*x \\| |"),
+            ("a\n\n####### deep", 3, "####### deep"),
+            ("a\n\n```\ncode\n  ```", 3, "```"),
+            ("a\n\n:::html\n<p>", 3, ":::html"),
+            ("a ^{b", 1, "^{b"),
+        ] {
+            let (_, found_line, found) = error_at(source);
+            assert_eq!((found_line, found.as_str()), (line, rest), "{source:?}");
+        }
+        let (message, _, rest) = error_at("*a **b* c**");
+        assert_eq!(
+            (message.as_str(), rest.as_str()),
+            ("Unclosed **", "**b* c**")
+        );
+    }
+
+    #[test]
+    fn test_prose_line_starts_are_not_list_markers() {
+        for source in [
+            "etc. and so on",
+            "word) more",
+            "NASA. Then",
+            "mix. Then",
+            "CV. Then",
+            "1995. It was",
+            "1995) It was",
+            "a... pause",
+            "see\nvs. that",
+        ] {
+            assert_eq!(html(source), format!("<p>{source}</p>"));
+        }
+        for (source, text) in [
+            (r"A\. Turing", "A. Turing"),
+            (r"12\. May", "12. May"),
+            (r"1\) first", "1) first"),
+        ] {
+            assert_eq!(html(source), format!("<p>{text}</p>"));
+        }
+        for marker in ["1.", "999)", "a.", "Z)", "xxxix.", "VIII)"] {
+            let source = format!("{marker} item");
+            assert!(html(&source).contains(&format!("kml-list-marker\">{marker}</span>")));
+        }
+        assert!(html("=[1995] item").contains("kml-list-marker\">1995.</span>"));
+    }
+
+    #[test]
+    fn test_whitespace_only_line_ends_a_list_like_an_empty_line() {
+        let expected = html("- a\n\n- b");
+        assert_eq!(html("- a\n  \n- b"), expected);
+        assert_eq!(html("- a\n\t\n- b"), expected);
+    }
+
+    #[test]
+    fn test_combined_emphasis() {
+        for (source, expected) in [
+            ("***both***", "<strong><em>both</em></strong>"),
+            ("**b *i***", "<strong>b <em>i</em></strong>"),
+            ("*i **b***", "<em>i <strong>b</strong></em>"),
+            ("***b** i*", "<em><strong>b</strong> i</em>"),
+            ("***i* b**", "<strong><em>i</em> b</strong>"),
+            ("**b***i*", "<strong>b</strong><em>i</em>"),
+            ("*i***b**", "<em>i</em><strong>b</strong>"),
+            ("*a****b*", "<em>a<strong></strong>b</em>"),
+            ("*a `*` b*", "<em>a <code>*</code> b</em>"),
+            ("*a [x](b*c) d*", "<em>a <a href=\"b*c\">x</a> d</em>"),
+            (
+                "**a $x**y$ b**",
+                "<strong>a <span class=\"math math-inline\">\\(x**y\\)</span> b</strong>",
+            ),
+        ] {
+            assert_eq!(html(source), format!("<p>{expected}</p>"), "{source}");
+        }
+        for source in ["***a**", "***a*", "**a *b** c*", "*a*** b"] {
+            assert!(error_at(source).0.starts_with("Unclosed *"), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_inline_code_delimiter_runs() {
+        for (source, expected) in [
+            ("``a ` b``", "a ` b"),
+            ("`` `a` ``", "`a`"),
+            ("`a``b`", "a``b"),
+            ("`` ``` ``", "```"),
+            ("`a\\`b`", "a`b"),
+            ("``a\\`b``", "a\\`b"),
+            ("`` ` $x$ **y** ``", "` $x$ **y**"),
+        ] {
+            assert_eq!(
+                html(source),
+                format!("<p><code>{expected}</code></p>"),
+                "{source}"
+            );
+        }
+        let (message, _, rest) = error_at("a ``b` c");
+        assert!(message.starts_with("Unclosed inline code"));
+        assert_eq!(rest, "``b` c");
+    }
+
+    #[test]
+    fn test_table_cells_keep_pipes_in_math_and_code() {
+        let table = html("| A | B |\n| - | - |\n| $|x|$ and \\(a|b\\) | `a|b` |");
+        assert!(table.contains("\\(|x|\\)</span> and <span"), "{table}");
+        assert!(table.contains("\\(a|b\\)"), "{table}");
+        assert!(table.contains("<td><code>a|b</code></td>"), "{table}");
+
+        // `\|` stays a plain pipe everywhere; other escapes reach TeX intact.
+        let table = html("| A | B |\n| - | - |\n| $\\|x\\|$ `a\\|b` c\\|d | $a\\>b$ \\^{x} |");
+        assert!(table.contains("\\(|x|\\)"), "{table}");
+        assert!(table.contains("<code>a|b</code> c|d</td>"), "{table}");
+        assert!(table.contains("\\(a\\&gt;b\\)</span> ^{x}</td>"), "{table}");
+
+        let (message, line, _) = error_at("| A | B |\n| - | - |\n| $5 | $10 |");
+        assert_eq!(line, 3);
+        assert!(message.contains("1 cells"), "{message}");
+    }
+
+    #[test]
+    fn test_one_column_table() {
+        let expected = "<table><thead><tr><th>H</th></tr></thead>\
+                        <tbody><tr><td>a</td></tr><tr><td>-</td></tr></tbody></table>";
+        assert_eq!(html("| H |\n| --- |\n| a |\n| - |"), expected);
+        assert_eq!(
+            html("text\n| H |\n|---|\n| a |\n| - |"),
+            format!("<p>text</p>\n{expected}")
+        );
+        assert!(html("| H |\n| :-: |").contains("<th style=\"text-align: center\">H</th>"));
+        for prose in ["H\n---\na", "| a\n| -", "|\n| - |", "see |\n| A | B |"] {
+            assert_eq!(html(prose), format!("<p>{prose}</p>"));
+        }
+    }
+
     #[test]
     fn test_prelex_showcase() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/showcase.kml");
         let source = std::fs::read_to_string(&path).unwrap();
         let r = pre_lex(&source);
         assert!(r.is_ok(), "showcase pre_lex should succeed: {:?}", r);
+    }
+
+    #[test]
+    fn marks_highlight_text() {
+        assert_eq!(html("a ==b c== d"), "<p>a <mark>b c</mark> d</p>");
+        assert_eq!(html("==a== ==b=="), "<p><mark>a</mark> <mark>b</mark></p>");
+        assert_eq!(html("==a\nb=="), "<p><mark>a\nb</mark></p>");
+        assert_eq!(html("- ==a=="), "<ul><li><p><mark>a</mark></p></li></ul>");
+        assert_eq!(html("# ==A=="), r#"<h1 id="--a--"><mark>A</mark></h1>"#);
+        assert!(html("| ==a== |\n| - |\n| b |").contains("<th><mark>a</mark></th>"));
+    }
+
+    #[test]
+    fn marks_nest_with_other_markup() {
+        assert_eq!(
+            html("==a **b *c*** `==` [l](u)=="),
+            "<p><mark>a <strong>b <em>c</em></strong> <code>==</code> <a href=\"u\">l</a></mark></p>"
+        );
+        assert_eq!(
+            html("***==a==***"),
+            "<p><strong><em><mark>a</mark></em></strong></p>"
+        );
+        assert_eq!(
+            html("==***a** b*=="),
+            "<p><mark><em><strong>a</strong> b</em></mark></p>"
+        );
+        assert!(html("==$|f| \\le g$ holds==").starts_with("<p><mark><span class=\"math"));
+        assert!(html("a^[==b==]").contains("<mark>b</mark>"));
+    }
+
+    #[test]
+    fn unpaired_equals_signs_are_literal() {
+        for source in [
+            "a == b",
+            "a == b == c",
+            "x==y",
+            "==",
+            "====",
+            "=====",
+            "a === b ===",
+            "== a==",
+            "==a ==",
+            "x = y",
+        ] {
+            assert_eq!(html(source), format!("<p>{source}</p>"));
+        }
+        assert_eq!(html(r"\==a\=="), "<p>==a==</p>");
+        assert_eq!(html(r"==a\=b=="), "<p><mark>a=b</mark></p>");
+    }
+
+    #[test]
+    fn marks_that_cross_other_markup_are_literal() {
+        assert_eq!(html("**==a** b=="), "<p><strong>==a</strong> b==</p>");
+        assert_eq!(html("==a **b== c**"), "<p>==a <strong>b== c</strong></p>");
+        assert_eq!(
+            html("==a **b== c** d=="),
+            "<p><mark>a <strong>b== c</strong> d</mark></p>"
+        );
+        assert_eq!(
+            html("***==a** b==*"),
+            "<p><em><strong>==a</strong> b==</em></p>"
+        );
+        // Bold and italic still fail where they did before.
+        assert_eq!(
+            error_at("x ==**a=="),
+            ("Unclosed **".into(), 1, "**a==".into())
+        );
+        assert_eq!(
+            error_at("**==*a** b*=="),
+            ("Unclosed *".into(), 1, "*a** b*==".into())
+        );
+    }
+
+    #[test]
+    fn marks_do_not_start_lists() {
+        assert_eq!(html("=={1}== x"), "<p><mark>{1}</mark> x</p>");
+        assert!(html("=[1] ==x==\n= y").starts_with("<ol"));
+    }
+
+    #[test]
+    fn footnote_links_do_not_nest() {
+        let out = html("a^[**[b](c)**](d)");
+        assert!(
+            out.contains("<strong><a href=\"c\">b</a></strong> <a href=\"d\">d</a>"),
+            "{out}"
+        );
+        let out = html("a^[**[b](c)**]");
+        assert_eq!(out.matches("<a ").count(), 1, "{out}");
     }
 }

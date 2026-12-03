@@ -45,7 +45,7 @@ HTML output
 
 # Pre-lexer
 
-Single forward scan over the raw source characters. Maintains a `mode` state variable with values `{normal, math_inline, math_display, code_inline, code_display}`. On each character, checks for opening/closing delimiters and transitions mode. Outputs a flat list of annotated spans:
+Single forward scan over the raw source characters. At each character, `match_region` checks for an opening delimiter and, if there is one, finds its closing delimiter; the scan then continues after the region. The inline parser, table row splitter, and display-math splitter call the same `match_region`, so every stage agrees on where code and math end. Outputs a flat list of annotated spans:
 
 ```text
 Span { start: usize, end: usize, kind: SpanKind }
@@ -55,8 +55,9 @@ where `SpanKind ∈ { Normal, MathInline, MathDisplay, CodeInline, CodeDisplay }
 
 Key rules:
 - Code delimiters take priority over math delimiters (checked first).
-- Transitions are only valid from `normal` mode — no nesting.
+- Regions do not nest: nothing inside a region opens another.
 - Opening and closing delimiters only count when they are unescaped. Escaping is defined by an odd number of immediately preceding backslashes.
+- Inline code closes at a run of exactly as many backticks as opened it.
 - Unmatched delimiters -> immediate compile error with position.
 
 ---
@@ -80,7 +81,7 @@ Consumes the post-expansion source line by line. Maintains an indentation stack.
 
 ```text
 Block =
-  | Heading { level, id, text }
+  | Heading { level, id, text, inlines }
   | Paragraph { inlines }
   | List { ordered, items: [ListItem] }
   | ListItem { marker, blocks: [Block] }
@@ -100,39 +101,45 @@ Algorithm:
 5. List items push/pop the indent stack as depth changes.
 6. Ordered list parsing maintains a per-list marker state. Visible markers such as `1.`, `c)`, or `iv.` infer a counter template. Explicit markers such as `=[4]`, `=[a:i]`, `=[a):i]`, or `=[Problem {a}:i]` do the same with additional control. Bare `=` renders the current template at the next value; at list start it defaults to arabic `1.`.
 7. Code and math blocks are consumed as opaque content — no further parsing inside them at this stage.
-8. Table parsing recognizes pipe-delimited Markdown rows with a dash delimiter row. Rows before the delimiter are table headers; multiple pre-delimiter rows create multi-row headers. Delimiter colons set per-column alignment.
+8. Table parsing recognizes pipe-delimited Markdown rows with a dash delimiter row. Rows before the delimiter are table headers; multiple pre-delimiter rows create multi-row headers. Delimiter colons set per-column alignment. Cells split at unescaped pipes outside code and math regions. A row with one cell counts as a table row only if it has both outer pipes.
 9. Table cell merge markers are resolved during block parsing. `>` and `<` extend the visible cell to the left, and `^` extends the visible cell above. Escaped `\>`, `\<`, and `\^` remain literal content. The resolved span grid must be rectangular, otherwise parsing fails.
 10. A dash-only column across table rows is treated as a vertical header separator. The separator column is omitted, and body cells to its left are emitted as row header cells.
 11. Paragraph text is split around unescaped `$$...$$` and `\[...\]` display-math spans. Text before and after the span becomes paragraph blocks.
 12. Blockquotes strip one `>` marker and an optional following space from each quoted line, then recursively run block parsing on the stripped content. This is why `> > > ```lang` works: each quote layer removes one marker, then the code fence is parsed normally with its raw content padding stripped by the code-block parser.
+13. Every error and every internal link carries byte offsets into the text it was parsed from. The block parser maps them through joined lines, stripped quote markers, and unescaped table pipes to the expanded source, and the macro map takes them from there to the original source.
 
 ---
 
 # Inline Parser
 
-Runs over the `text` field of `Paragraph` nodes (and heading text). Left-to-right character scan with an explicit stack.
+Runs over paragraph, heading, table cell, and footnote text while blocks are parsed. Left-to-right character scan with an explicit stack.
 
 ```text
 Inline =
   | Text { content }
   | Bold { children: [Inline] }
   | Italic { children: [Inline] }
+  | Mark { children: [Inline] }
   | Code { content }
   | InlineMath { content }
   | Link { text, href }
-  | Footnote { note, href }
+  | WikiLink { target, heading, label, range }
+  | Footnote { note: [Inline], href }
   | Superscript { content }
   | Subscript { content }
 ```
 
 Algorithm:
-1. Scan left to right, tokenizing unescaped delimiters (`**`, `*`, `` ` ``, `$`, `\(`, `[`, `^{`, `_{`).
-2. On opening token, push frame onto stack: `Frame { kind, start_pos }`.
-3. On closing token, pop matching frame and emit inline node.
-4. If closing token has no matching open frame -> compile error.
-5. If end of input with non-empty stack -> compile error.
-6. On code or math open token, enter suppression mode: consume raw characters until matching close, emit opaque inline node, exit suppression mode.
-7. Escaped delimiters are emitted as text with the escape backslash removed. Plain `[label]` is text; only `[label](url)` emits a link. Literal link-shaped text is written by escaping the closing bracket: `[label\](url)`.
+1. Scan left to right, tokenizing unescaped delimiters (`**`, `*`, `==`, `` ` ``, `$`, `\(`, `[`, `^{`, `_{`).
+2. Emphasis keeps a stack of open frames, at most one bold, one italic, and one mark. A run of `*` closes the top frame first, then opens frames with what is left, bold before italic.
+3. `***` opens bold and italic together; if bold closes first, the two frames swap so that italic is the outer one.
+4. If a closing token matches a frame below the top -> compile error at the top frame.
+5. If end of input with non-empty stack -> compile error at the first open frame.
+6. Mark frames never cause an error. `==` closes a mark only if it is the top frame; otherwise it is text. A mark frame that is on top when a bold or italic frame below it closes, or that is still open at the end, is turned back into `==` and its children.
+7. Code, math, links, footnotes, and sup/sub are consumed whole, so nothing inside them opens or closes emphasis.
+8. Internal links are matched by `WikiLink::match_at` only when `Syntax::wiki_links` is set. The table row splitter calls it too, so a pipe in a link does not split a cell.
+9. Headings and footnotes fall back to plain text if their inline markup is invalid.
+10. Escaped delimiters are emitted as text with the escape backslash removed. Plain `[label]` is text; only `[label](url)` emits a link. Literal link-shaped text is written by escaping the closing bracket: `[label\](url)`.
 
 ---
 
@@ -144,8 +151,21 @@ Walks the AST looking for `DisplayMath`, `InlineMath`, and `CodeBlock` nodes. Fo
 
 # HTML Emitter
 
-Single recursive AST walk. Maintains two global tables built during the walk:
-- `heading_table: Map<id, slug>` — populated on `Heading` nodes.
+Single recursive AST walk. It keeps:
+- `headings` — the ID and visible text of every heading, collected before the walk so that `[[#heading]]` can point forward. Only filled when internal links are on.
 - `footnote_count` — footnotes are numbered in order of encounter and each note is emitted in place, right after its superscript, as a `.sidenote` span.
 
+Internal links are resolved here, not in the parser. The live renderer therefore reuses its parsed chunks and still asks the resolver about every link on each render.
+
 Emission rules are straightforward node-to-tag mappings. Frontmatter metadata becomes the appropriate `<meta>` tags.
+
+---
+
+# Options
+
+`CompileOptions { safe, wiki_links }` is plain data that a host passes to `compile_with`, `lint_with`, or `LiveCompilerInner::with_options`. Its default is plain KML.
+
+- `safe` only affects the emitter.
+- `wiki_links` affects the parser, which sees it as `Syntax`, and the emitter.
+
+`find_wiki_links` parses a document with internal links on and returns each link with its byte range in the original source. `src/wasm.rs` holds everything that faces JavaScript: option objects, resolver callbacks, and UTF-16 ranges.

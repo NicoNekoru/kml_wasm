@@ -26,7 +26,9 @@ pub(crate) fn find_unescaped_sequence(
         if !is_escaped_at(text, byte_idx) {
             return Some(byte_idx);
         }
-        search_start = byte_idx + needle.len();
+        // Step over only the escaped character: in `\$$$` the closing `$$`
+        // overlaps the escaped match.
+        search_start = byte_idx + needle.chars().next().map_or(1, char::len_utf8);
     }
     None
 }

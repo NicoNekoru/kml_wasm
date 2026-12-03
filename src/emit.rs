@@ -1,10 +1,10 @@
 //! HTML emitter: walk AST and emit HTML.
 //! Math nodes emitted as \( \) / \[ \] for client-side MathJax.
 
-use crate::ast::{Block, Inline, TableAlignment, TableCell};
-use crate::inline::parse_inline;
+use crate::ast::{plain_text, Block, Inline, TableAlignment, TableCell};
+use crate::options::CompileOptions;
+use crate::wiki::{LinkResolver, ResolvedLink, WikiLink};
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -53,35 +53,96 @@ fn is_safe_lang(lang: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
 }
 
-pub struct Emitter {
-    /// Footnotes emitted so far; numbers run in document order.
-    footnote_count: usize,
-    heading_ids: HashMap<String, String>,
-    safe: bool,
+/// The fragment that a heading, or a link to one, gets from its text.
+fn heading_slug(text: &str) -> String {
+    let spaced: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == ' ' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = spaced.split_whitespace().collect::<Vec<_>>().join("-");
+    if slug.is_empty() {
+        "heading".to_string()
+    } else {
+        slug
+    }
 }
 
-impl Emitter {
-    pub fn new() -> Self {
+fn heading_id<'a>(id: Option<&'a str>, text: &str) -> Cow<'a, str> {
+    match id {
+        Some("") => Cow::Borrowed("heading"),
+        Some(id) => Cow::Borrowed(id),
+        None => Cow::Owned(heading_slug(text)),
+    }
+}
+
+/// A heading that a `[[#link]]` in the same document can point to.
+struct HeadingTarget {
+    id: String,
+    text: String,
+}
+
+fn collect_headings(blocks: &[Block], headings: &mut Vec<HeadingTarget>) {
+    for block in blocks {
+        match block {
+            Block::Heading {
+                id, text, inlines, ..
+            } => headings.push(HeadingTarget {
+                id: heading_id(id.as_deref(), text).into_owned(),
+                text: plain_text(inlines).to_lowercase(),
+            }),
+            Block::Blockquote { blocks } => collect_headings(blocks, headings),
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_headings(&item.blocks, headings);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every link in `inlines`: its URL, or `None` for an internal link.
+fn link_hrefs(inlines: &[Inline]) -> Vec<Option<&str>> {
+    inlines
+        .iter()
+        .flat_map(|inline| match inline {
+            Inline::Link { href, .. } => vec![Some(href.as_str())],
+            Inline::WikiLink { .. } => vec![None],
+            Inline::Bold { children } | Inline::Italic { children } | Inline::Mark { children } => {
+                link_hrefs(children)
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+pub struct Emitter<'a> {
+    options: CompileOptions,
+    resolver: Option<&'a LinkResolver<'a>>,
+    /// Footnotes emitted so far; numbers run in document order.
+    footnote_count: usize,
+    headings: Vec<HeadingTarget>,
+}
+
+impl<'a> Emitter<'a> {
+    pub fn new(options: CompileOptions, resolver: Option<&'a LinkResolver<'a>>) -> Self {
         Self {
+            options,
+            resolver,
             footnote_count: 0,
-            heading_ids: HashMap::new(),
-            safe: false,
+            headings: Vec::new(),
         }
     }
 
-    /// Emitter that strips raw HTML blocks, allowlists link schemes, and
-    /// validates code-fence language identifiers. Use when rendering KML from
-    /// untrusted sources.
-    pub fn new_safe() -> Self {
-        Self {
-            footnote_count: 0,
-            heading_ids: HashMap::new(),
-            safe: true,
-        }
-    }
-
-    fn render_href<'a>(&self, href: &'a str) -> Cow<'a, str> {
-        if self.safe {
+    fn render_href<'h>(&self, href: &'h str) -> Cow<'h, str> {
+        if self.options.safe {
             Cow::Owned(sanitize_url(href))
         } else {
             Cow::Borrowed(href)
@@ -90,7 +151,10 @@ impl Emitter {
 
     pub fn emit_html(&mut self, blocks: &[Block], _frontmatter: Option<&str>) -> String {
         self.footnote_count = 0;
-        self.heading_ids.clear();
+        self.headings.clear();
+        if self.options.wiki_links {
+            collect_headings(blocks, &mut self.headings);
+        }
         blocks
             .iter()
             .map(|b| self.emit_block(b))
@@ -100,52 +164,18 @@ impl Emitter {
 
     fn emit_block(&mut self, block: &Block) -> String {
         match block {
-            Block::Heading { level, id, text } => {
-                let id_slug = match id {
-                    Some(ref id) => id.clone(),
-                    None => {
-                        let s: String = text
-                            .to_lowercase()
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '-' || c == ' ' {
-                                    c
-                                } else {
-                                    '-'
-                                }
-                            })
-                            .collect::<String>()
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join("-");
-                        s.chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                            .collect::<String>()
-                    }
-                };
-                let id_slug = if id_slug.is_empty() {
-                    "heading".to_string()
-                } else {
-                    id_slug
-                };
-                self.heading_ids.insert(text.clone(), id_slug.clone());
-                let heading_inlines = parse_inline(text).unwrap_or_else(|_| {
-                    vec![Inline::Text {
-                        content: text.clone(),
-                    }]
-                });
-                let inner: String = heading_inlines
-                    .iter()
-                    .map(|inl| self.emit_inline(inl))
-                    .collect();
-                format!(
-                    "<h{level} id=\"{}\">{inner}</h{level}>",
-                    escape_html(&id_slug)
-                )
+            Block::Heading {
+                level,
+                id,
+                text,
+                inlines,
+            } => {
+                let id = heading_id(id.as_deref(), text);
+                let inner = self.emit_inlines(inlines);
+                format!("<h{level} id=\"{}\">{inner}</h{level}>", escape_html(&id))
             }
             Block::Paragraph { inlines } => {
-                let inner: String = inlines.iter().map(|inl| self.emit_inline(inl)).collect();
-                format!("<p>{inner}</p>")
+                format!("<p>{}</p>", self.emit_inlines(inlines))
             }
             Block::List { ordered, items } => {
                 if *ordered {
@@ -215,7 +245,7 @@ impl Emitter {
                 out
             }
             Block::CodeBlock { lang, content } => {
-                let lang_attr = if lang.is_empty() || (self.safe && !is_safe_lang(lang)) {
+                let lang_attr = if lang.is_empty() || (self.options.safe && !is_safe_lang(lang)) {
                     String::new()
                 } else {
                     format!(" class=\"language-{}\"", escape_html(lang))
@@ -232,7 +262,7 @@ impl Emitter {
                 )
             }
             Block::HtmlBlock { content } => {
-                if self.safe {
+                if self.options.safe {
                     "<!-- kml: raw HTML block stripped in safe mode -->".to_string()
                 } else {
                     content.clone()
@@ -258,31 +288,16 @@ impl Emitter {
             };
             attrs.push_str(&format!(" style=\"text-align: {value}\""));
         }
-        let inner: String = cell
-            .inlines
-            .iter()
-            .map(|inl| self.emit_inline(inl))
-            .collect();
+        let inner = self.emit_inlines(&cell.inlines);
         format!("<{tag}{attrs}>{inner}</{tag}>")
     }
 
     /// A footnote's note is inline markup. Its href is either the note's own
     /// first link or a separate `(url)`, which links the whole note.
-    fn emit_note_body(&mut self, note: &str, href: &str) -> String {
-        let inlines = parse_inline(note).unwrap_or_else(|_| {
-            vec![Inline::Text {
-                content: note.to_string(),
-            }]
-        });
-        let note_hrefs: Vec<&str> = inlines
-            .iter()
-            .filter_map(|inl| match inl {
-                Inline::Link { href, .. } => Some(href.as_str()),
-                _ => None,
-            })
-            .collect();
-        let body: String = inlines.iter().map(|inl| self.emit_inline(inl)).collect();
-        if href.is_empty() || note_hrefs.contains(&href) {
+    fn emit_note_body(&mut self, note: &[Inline], href: &str) -> String {
+        let body = self.emit_inlines(note);
+        let note_hrefs = link_hrefs(note);
+        if href.is_empty() || note_hrefs.contains(&Some(href)) {
             return body;
         }
         let safe_href = escape_html(self.render_href(href).as_ref());
@@ -294,17 +309,74 @@ impl Emitter {
         }
     }
 
+    /// Where an internal link goes, or `None` if it goes nowhere.
+    fn resolve(&self, link: &WikiLink) -> Option<ResolvedLink> {
+        let heading = link.last_heading();
+        if link.target.is_empty() {
+            return self.heading_fragment(heading?).map(ResolvedLink::from);
+        }
+        let mut resolved = match self.resolver {
+            Some(resolver) => resolver(&link.target, link.heading.as_deref())?,
+            None => link.default_href().into(),
+        };
+        if let Some(heading) = heading.filter(|_| !resolved.href.contains('#')) {
+            resolved.href.push('#');
+            resolved.href.push_str(&heading_slug(heading));
+        }
+        resolved.href = self.render_href(&resolved.href).into_owned();
+        Some(resolved).filter(|resolved| !resolved.href.is_empty())
+    }
+
+    /// Find a heading of this document by its ID or its text.
+    fn heading_fragment(&self, heading: &str) -> Option<String> {
+        let text = heading.to_lowercase();
+        let slug = heading_slug(heading);
+        self.headings
+            .iter()
+            .find(|target| target.id == heading || target.text == text)
+            .or_else(|| self.headings.iter().find(|target| target.id == slug))
+            .map(|target| format!("#{}", target.id))
+    }
+
+    fn emit_wiki_link(&self, link: &WikiLink) -> String {
+        let resolved = self.resolve(link);
+        let mut attrs = match &resolved {
+            Some(ResolvedLink { href, .. }) => {
+                format!("class=\"wikilink\" href=\"{}\"", escape_html(href))
+            }
+            None => "class=\"wikilink wikilink-unresolved\"".to_string(),
+        };
+        attrs.push_str(&format!(" data-target=\"{}\"", escape_html(&link.target)));
+        if let Some(heading) = &link.heading {
+            attrs.push_str(&format!(" data-heading=\"{}\"", escape_html(heading)));
+        }
+        let text = link
+            .label
+            .clone()
+            .or_else(|| resolved.and_then(|resolved| resolved.text))
+            .unwrap_or_else(|| link.default_text());
+        format!("<a {attrs}>{}</a>", escape_html(&text))
+    }
+
+    fn emit_inlines(&mut self, inlines: &[Inline]) -> String {
+        inlines
+            .iter()
+            .map(|inline| self.emit_inline(inline))
+            .collect()
+    }
+
     fn emit_inline(&mut self, inline: &Inline) -> String {
         match inline {
             Inline::Text { content } => escape_html(content),
             Inline::LineBreak => "<br>".to_string(),
             Inline::Bold { children } => {
-                let inner: String = children.iter().map(|c| self.emit_inline(c)).collect();
-                format!("<strong>{inner}</strong>")
+                format!("<strong>{}</strong>", self.emit_inlines(children))
             }
             Inline::Italic { children } => {
-                let inner: String = children.iter().map(|c| self.emit_inline(c)).collect();
-                format!("<em>{inner}</em>")
+                format!("<em>{}</em>", self.emit_inlines(children))
+            }
+            Inline::Mark { children } => {
+                format!("<mark>{}</mark>", self.emit_inlines(children))
             }
             Inline::Code { content } => format!("<code>{}</code>", escape_html(content)),
             Inline::InlineMath { content } => {
@@ -321,6 +393,7 @@ impl Emitter {
                     escape_html(text)
                 )
             }
+            Inline::WikiLink { link } => self.emit_wiki_link(link),
             Inline::Footnote { note, href } => {
                 self.footnote_count += 1;
                 let num = self.footnote_count;
@@ -334,11 +407,5 @@ impl Emitter {
             Inline::Superscript { content } => format!("<sup>{}</sup>", escape_html(content)),
             Inline::Subscript { content } => format!("<sub>{}</sub>", escape_html(content)),
         }
-    }
-}
-
-impl Default for Emitter {
-    fn default() -> Self {
-        Self::new()
     }
 }

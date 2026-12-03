@@ -17,6 +17,8 @@ cargo run --bin compile_kml -- path/to/file.kml
 cat path/to/file.kml | cargo run --bin compile_kml
 ```
 
+Add `--safe` for untrusted input, or `--wiki-links` to turn on [internal links](#internal-links).
+
 The command prints the compiled body HTML snippet to stdout and reports compile errors with line, column, and byte offset diagnostics.
 
 ## Linter
@@ -28,6 +30,8 @@ source line, column, caret, expected delimiter, and a corrective hint:
 cargo run --bin kml-lint -- path/to/file.kml
 cargo run --bin kml-lint -- --json path/to/file.kml
 ```
+
+Pass `--wiki-links` if the host turns internal links on.
 
 The JSON form is intended for editor integrations. Inline math is line-scoped,
 so a missing `$` or `\)` is reported at its opening delimiter instead of being
@@ -41,6 +45,48 @@ let safe = kml_wasm::compile_inner_safe(untrusted_source)?;
 ```
 
 Use `compile_inner(source)` from native Rust code when you want a `Result<String, CompileError>`. Use `compile_inner_safe(source)` for KML from untrusted sources — it strips raw `:::html` blocks, allowlists link URL schemes, and validates code-fence language identifiers. See [`spec/language.md`](spec/language.md#safe-mode) for the full safe-mode contract.
+
+## Internal links
+
+`[[Page]]`, `[[Page#Heading]]`, and `[[Page|label]]` link documents by name, which is what a wiki or an Obsidian-style notebook needs. They are **off by default**: without the option, `[[...]]` is ordinary text. The full syntax is in [`spec/language.md`](spec/language.md#internal-links).
+
+The compiler does not know which pages exist. The host tells it with a resolver. Return a URL, or a URL and the text to show, or nothing if there is no such page. Without a resolver, the page name becomes a relative URL.
+
+```rust
+use kml_wasm::{compile_with, find_wiki_links, CompileOptions};
+
+let options = CompileOptions { wiki_links: true, ..Default::default() };
+let html = compile_with(source, options, Some(&|target, _heading| {
+    pages.get(target).map(|page| page.url.as_str().into())
+}))?;
+
+// For backlinks, a link graph, or renaming a page:
+for link in find_wiki_links(source)? {
+    println!("{} at {:?}", link.target, link.range); // byte range in `source`
+}
+```
+
+```ts
+import { compile, LiveCompiler, wiki_links } from 'kml_wasm'
+
+const options = {
+  wikiLinks: true,
+  resolveLink: (target, heading) => {
+    const page = pages.get(target)
+    return page && { href: page.url, text: page.title }
+  },
+}
+const html = compile(source, options)
+const live = new LiveCompiler(options)
+
+wiki_links(source) // [{ target, heading, label, from, to }]
+```
+
+- `resolveLink` must answer right away, so look pages up before compiling. An error it throws is thrown from `compile`.
+- `LiveCompiler` asks the resolver again on every `render`, so a link updates once its page exists. The resolver must not use that same `LiveCompiler`.
+- `from` and `to` count UTF-16 units, so `source.slice(from, to)` is the link.
+- Links are emitted as `<a class="wikilink" href data-target data-heading>`. A link to a missing page also has the class `wikilink-unresolved`, and no `href`.
+- `![[...]]` is left as text for the host to turn into an embed.
 
 ## WASM build
 
@@ -58,8 +104,10 @@ import init, { compile, compile_safe } from 'kml_wasm'
 
 await init()
 const html = compile('# Title')
-const safeHtml = compile_safe(untrustedSource)
+const safeHtml = compile_safe(untrustedSource) // same as compile(source, { safe: true })
 ```
+
+`compile(source, options)` and `new LiveCompiler(options)` accept the options `safe`, `wikiLinks`, and `resolveLink`. All are optional.
 
 For interactive editors, use the stateful `LiveCompiler` export. It keeps parsed
 AST blocks for unchanged top-level chunks and re-emits the full document so

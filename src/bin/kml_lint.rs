@@ -3,9 +3,10 @@
 //! Usage:
 //!   kml-lint path/to/file.kml [...]
 //!   kml-lint --json path/to/file.kml
+//!   kml-lint --wiki-links path/to/file.kml
 //!   cat file.kml | kml-lint
 
-use kml_wasm::SourceDiagnostic;
+use kml_wasm::{json_optional_string, json_string, CompileOptions, SourceDiagnostic};
 use std::io::Read;
 
 struct Input {
@@ -13,35 +14,7 @@ struct Input {
     source: String,
 }
 
-fn json_string(value: &str) -> String {
-    let mut output = String::with_capacity(value.len() + 2);
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '\u{08}' => output.push_str("\\b"),
-            '\u{0c}' => output.push_str("\\f"),
-            character if character.is_control() => {
-                output.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => output.push(character),
-        }
-    }
-    output.push('"');
-    output
-}
-
 fn diagnostic_json(path: Option<&str>, diagnostic: &SourceDiagnostic) -> String {
-    let path = path.map(json_string).unwrap_or_else(|| "null".to_string());
-    let help = diagnostic
-        .help
-        .as_deref()
-        .map(json_string)
-        .unwrap_or_else(|| "null".to_string());
     format!(
         concat!(
             "{{",
@@ -55,9 +28,9 @@ fn diagnostic_json(path: Option<&str>, diagnostic: &SourceDiagnostic) -> String 
             "\"line_text\":{line_text}",
             "}}"
         ),
-        path = path,
+        path = json_optional_string(path),
         message = json_string(&diagnostic.message),
-        help = help,
+        help = json_optional_string(diagnostic.help.as_deref()),
         offset = diagnostic.offset,
         line = diagnostic.line,
         column = diagnostic.column,
@@ -89,17 +62,19 @@ fn read_inputs(paths: &[String]) -> Result<Vec<Input>, String> {
 
 fn main() {
     let mut json = false;
+    let mut options = CompileOptions::default();
     let mut paths = Vec::new();
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
             "--json" => json = true,
             "--help" | "-h" => {
                 println!(
-                    "Usage: kml-lint [--json] [path.kml ...]\n\
+                    "Usage: kml-lint [--json] [--wiki-links] [path.kml ...]\n\
                      With no paths, reads Kernel ML from stdin."
                 );
                 return;
             }
+            argument if options.apply_flag(argument) => {}
             argument if argument.starts_with('-') => {
                 eprintln!("Unknown option: {argument}");
                 std::process::exit(2);
@@ -116,7 +91,7 @@ fn main() {
     let mut diagnostic_count = 0usize;
 
     for input in inputs {
-        let diagnostics = kml_wasm::lint_source(&input.source);
+        let diagnostics = kml_wasm::lint_with(&input.source, options);
         diagnostic_count += diagnostics.len();
         for diagnostic in diagnostics {
             if json {
